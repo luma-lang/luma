@@ -13,7 +13,7 @@ SUFFIX = ".exe" if os.name == "nt" else ""
 PROGRAMS = ("string_lifetime", "string_scan", "reduction_order", "float_struct", "math",
             "enums_switch", "enum_match_payload",
             "large_fixed_arrays", "radix_sort", "net_strings", "net_concurrent_recv", "slice_fold", "mask_width",
-            "index_updates", "range_folds", "checked_loops", "ascii_case", "vec_append",
+            "index_updates", "range_folds", "checked_loops", "ascii_case", "vec_append", "array_copy",
             "vec_sum", "vec_slice_args", "opt_edge_cases", "str_reclaim", "optional_length",
             "borrowed_containers", "rand_reduction", "unsigned_math", "short_circuit", "arm64_loop_alias",
             "expression_calls", "float_expressions", "contextual_names", "inline_alias",
