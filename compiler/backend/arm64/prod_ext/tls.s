@@ -3575,6 +3575,8 @@ tls_app_recv:
     ldr x1, [x19, #32]      // certPem
     ldr x2, [x19, #48]      // keyPem
     bl pe_tls_setup_cert
+    cmp x0, #0
+    b.lt .Lpe_tls_conn_fail_fd
     mov x0, x27
     b .Lpe_ret
 
@@ -3705,6 +3707,8 @@ tls_app_recv:
     ldr x1, [x19, #32]
     ldr x2, [x19, #48]
     bl pe_tls_setup_cert
+    cmp x0, #0
+    b.lt .Lpe_tls_conn_fail
     mov x0, x28
     bl tls_handshake_server
 4:  cmp x0, #0

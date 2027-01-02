@@ -149,6 +149,10 @@ def main():
                             build[0], *build[2:]], check=True, timeout=60)
             passed += 1
             print("PASS fork parent and child results")
+            subprocess.run([sys.executable, "-B", ROOT / "tests/net/tls_cert_validation.py",
+                            build[0], *build[2:]], check=True, timeout=90)
+            passed += 1
+            print("PASS tls certificate and key validation")
             subprocess.run([sys.executable, "-B", ROOT / "tests/net/dtls_record_bounds.py",
                             build[0], *build[2:]], check=True, timeout=120)
             passed += 1

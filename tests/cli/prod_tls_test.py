@@ -380,15 +380,78 @@ def test_phase4_tls_key_scrubbing(td: str):
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
 
+    def _ed25519_pub(sk: bytes) -> bytes:
+        p = (1 << 255) - 19
+        d = (-121665 * pow(121666, p - 2, p)) % p
+        by = (4 * pow(5, p - 2, p)) % p
+        x2 = ((by * by - 1) * pow(d * by * by + 1, p - 2, p)) % p
+        bx = pow(x2, (p + 3) // 8, p)
+        if (bx * bx - x2) % p != 0:
+            bx = (bx * pow(2, (p - 1) // 4, p)) % p
+        if bx & 1:
+            bx = p - bx
+        def add(P, Q):
+            x1, y1, z1, t1 = P; x2, y2, z2, t2 = Q
+            a = ((y1 - x1) * (y2 - x2)) % p
+            b = ((y1 + x1) * (y2 + x2)) % p
+            c = (2 * d * t1 * t2) % p
+            dd = (2 * z1 * z2) % p
+            e, f, g, h = (b - a) % p, (dd - c) % p, (dd + c) % p, (b + a) % p
+            return (e * f % p, g * h % p, f * g % p, e * h % p)
+        h = bytearray(hashlib.sha512(sk[:32]).digest()[:32])
+        h[0] &= 248; h[31] = (h[31] & 127) | 64
+        s = int.from_bytes(h, "little")
+        R = (0, 1, 1, 0); B = (bx, by, 1, bx * by % p)
+        while s:
+            if s & 1:
+                R = add(R, B)
+            B = add(B, B); s >>= 1
+        zi = pow(R[2], p - 2, p)
+        x, y = (R[0] * zi) % p, (R[1] * zi) % p
+        return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+    import hashlib
     seed = bytes((0xA5 ^ ((i * 37 + 11) & 0xFF)) for i in range(32))
+    pub = _ed25519_pub(seed)
     pkcs8_der = bytes.fromhex("302e020100300506032b657004220420") + seed
     key_pem = (
         "-----BEGIN PRIVATE KEY-----\n"
         + base64.b64encode(pkcs8_der).decode("ascii")
         + "\n-----END PRIVATE KEY-----\n"
     )
+    tbs = bytearray.fromhex(
+        "3081c4a00302010202143bb67fd819ea2548693815875751a47e4b2642423005"
+        "06032b6570300f310d300b06035504030c046c756d61301e170d323030313031"
+        "3030303030305a170d3439313233313233353935395a300f310d300b06035504"
+        "030c046c756d61302a300506032b6570032100"
+        + ("00" * 32)
+        + "a3333031300c0603551d130101ff04023000300e0603551d0f0101ff04040302"
+        "078030110603551d11040a300882046c756d61"
+    )
+    # Fix last SAN sequence bytes to exact 199B RFC 5280 template from tls_kdf.s
+    tbs_head = bytes.fromhex(
+        "3081c4a00302010202143bb67fd819ea2548693815875751a47e4b2642423005"
+        "06032b6570300f310d300b06035504030c046c756d61301e170d323030313031"
+        "3030303030305a170d3439313233313233353935395a300f310d300b06035504"
+        "030c046c756d61302a300506032b6570032100"
+    )
+    spki_and_rest = pub + bytes.fromhex("a3133011300f0603551d110408300687047f000001")
+    tbs_body = tbs_head[3:] + spki_and_rest
+    tbs_der = bytes([0x30, 0x81, len(tbs_body)]) + tbs_body
+    sig_alg = bytes.fromhex("300506032b6570")
+    sig_val = bytes.fromhex("034100") + (b"\x11" * 64)
+    cert_body = tbs_der + sig_alg + sig_val
+    cert_der = (bytes([0x30, 0x81, len(cert_body)]) if len(cert_body) < 256 else bytes([0x30, 0x82, (len(cert_body) >> 8) & 0xFF, len(cert_body) & 0xFF])) + cert_body
+    cert_b64 = base64.b64encode(cert_der).decode("ascii")
+    cert_pem = (
+        "-----BEGIN CERTIFICATE-----\n"
+        + "\n".join(cert_b64[i:i+64] for i in range(0, len(cert_b64), 64))
+        + "\n-----END CERTIFICATE-----\n"
+    )
     key_path = os.path.join(td, "ed25519.key")
+    cert_path = os.path.join(td, "ed25519.crt")
     open(key_path, "w").write(key_pem)
+    open(cert_path, "w").write(cert_pem)
 
     close_conn_flag = os.path.join(td, "close_conn.flag")
     close_srv_flag = os.path.join(td, "close_srv.flag")
@@ -405,11 +468,16 @@ import * as fs from "fs";
 
 function main(): i64 {{
     let key = "";
+    let cert = "";
     switch (fs.readFile("{key_path}")) {{
         case ok(t): {{ key = t; }}
         case err(_): {{ return 1; }}
     }}
-    const srv = tls.listen("127.0.0.1", {port}, "", key);
+    switch (fs.readFile("{cert_path}")) {{
+        case ok(t): {{ cert = t; }}
+        case err(_): {{ return 1; }}
+    }}
+    const srv = tls.listen("127.0.0.1", {port}, cert, key);
     if (srv < 0) {{ return 2; }}
     println("READY");
     // Accept one failed handshake first (must not leak seed or session state)
@@ -538,8 +606,13 @@ import * as fs from "fs";
 
 function main(): i64 {{
     let key = "";
+    let cert = "";
     switch (fs.readFile("{key_path}")) {{
         case ok(t): {{ key = t; }}
+        case err(_): {{ return 1; }}
+    }}
+    switch (fs.readFile("{cert_path}")) {{
+        case ok(t): {{ cert = t; }}
         case err(_): {{ return 1; }}
     }}
     const lfd = net.tcpListen("127.0.0.1", {wport});
@@ -548,7 +621,7 @@ function main(): i64 {{
     const cfd = net.tcpAccept(lfd);
     net.close(lfd);
     if (cfd < 0) {{ return 3; }}
-    const c = tls.wrapFd(cfd, 1, "", key, 0x0303, 0x0304);
+    const c = tls.wrapFd(cfd, 1, cert, key, 0x0303, 0x0304);
     if (c < 0) {{ net.close(cfd); return 4; }}
     const m = tls.recv(c, 64);
     tls.send(c, "WRAP_" + m);
