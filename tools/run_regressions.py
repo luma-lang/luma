@@ -149,6 +149,9 @@ def main():
                             build[0], *build[2:]], check=True, timeout=60)
             passed += 1
             print("PASS fork parent and child results")
+            subprocess.run([sys.executable, "-B", ROOT / "tests/net/dtls_record_bounds.py",
+                            build[0], *build[2:]], check=True, timeout=120)
+            passed += 1
             subprocess.run([sys.executable, "-B", ROOT / "tests/net/dns_limits.py",
                             build[0], *build[2:]], check=True, timeout=60)
             passed += 1
