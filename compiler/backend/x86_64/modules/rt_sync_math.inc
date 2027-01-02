@@ -564,13 +564,13 @@
     xor eax, eax
     ret
 
-# spawn(rsi=fn_ptr, rdx=arg) -> rax=tcb ([0]=fn, [8]=arg, [16]=ret, [24]=hThread)
+# spawn(rsi=fn_ptr, rdx=arg, rcx=extra_args_ptr_or_0) -> rax=tcb ([0]=fn, [8]=arg, [16]=ret, [24]=hThread)
 .Lws_spawn:
     push rbp; mov rbp, rsp
-    push rbx; push r12; push r13
+    push rbx; push r12; push r13; push r14
     and rsp, -16
     sub rsp, 48                             # 32B shadow + 16B stack args (rsp % 16 == 0)
-    mov r12, rsi; mov r13, rdx
+    mov r12, rsi; mov r13, rdx; mov r14, rcx
     xor ecx, ecx; mov edx, 4096; mov r8d, 0x3000; mov r9d, 4
     .byte 0xFF, 0x15; .long 0               # VirtualAlloc
 .Lws_p_va1:
@@ -580,7 +580,15 @@
     mov qword ptr [rbx + 8], r13
     mov qword ptr [rbx + 16], 0
     mov qword ptr [rbx + 24], 0
-    xor ecx, ecx                            # lpThreadAttributes
+    test r14, r14; jz 1f
+    mov qword ptr [rbx + 344], 1
+    mov rax, qword ptr [r14 + 0];  mov qword ptr [rbx + 352], rax
+    mov rax, qword ptr [r14 + 8];  mov qword ptr [rbx + 360], rax
+    mov rax, qword ptr [r14 + 16]; mov qword ptr [rbx + 368], rax
+    mov rax, qword ptr [r14 + 24]; mov qword ptr [rbx + 376], rax
+    mov rax, qword ptr [r14 + 32]; mov qword ptr [rbx + 384], rax
+    mov rax, qword ptr [r14 + 40]; mov qword ptr [rbx + 392], rax
+1:  xor ecx, ecx                            # lpThreadAttributes
     xor edx, edx                            # dwStackSize (default)
     lea r8, [rip + .Lws_tramp]              # lpStartAddress
     mov r9, rbx                             # lpParameter
@@ -591,14 +599,21 @@
     test rax, rax; jz .Lws_sp_free
     mov qword ptr [rbx + 24], rax
     mov rax, rbx
-    lea rsp, [rbp - 24]; pop r13; pop r12; pop rbx; pop rbp; ret
+    lea rsp, [rbp - 32]; pop r14; pop r13; pop r12; pop rbx; pop rbp; ret
 .Lws_tramp:
     push rbp; mov rbp, rsp
     push rbx; push rdi; push rsi
     and rsp, -16
     mov rbx, rcx                            # MS x64 arg1 = tcb
     mov rdi, qword ptr [rbx + 8]            # Luma internal ABI arg1 = arg
-    call qword ptr [rbx + 0]
+    cmp qword ptr [rbx + 344], 0; je 2f
+    mov rdi, qword ptr [rbx + 352]
+    mov rsi, qword ptr [rbx + 360]
+    mov rdx, qword ptr [rbx + 368]
+    mov rcx, qword ptr [rbx + 376]
+    mov r8,  qword ptr [rbx + 384]
+    mov r9,  qword ptr [rbx + 392]
+2:  call qword ptr [rbx + 0]
     mov qword ptr [rbx + 16], rax
     xor eax, eax
     lea rsp, [rbp - 24]; pop rsi; pop rdi; pop rbx; pop rbp; ret
@@ -608,7 +623,7 @@
 .Lws_p_vf1:
 .Lws_sp_fail:
     xor eax, eax
-    lea rsp, [rbp - 24]; pop r13; pop r12; pop rbx; pop rbp; ret
+    lea rsp, [rbp - 32]; pop r14; pop r13; pop r12; pop rbx; pop rbp; ret
 
 # join(rsi=tcb) -> rax=ret_val
 .Lws_join:
