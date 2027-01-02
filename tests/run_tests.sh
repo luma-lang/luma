@@ -287,6 +287,11 @@ if python3 "$ROOT/tests/regressions/table_limits.py" "$LUMA"; then
 else
     fail "Token, AST node, and string pool limits"
 fi
+if python3 "$ROOT/tests/regressions/code_buffer_limit.py" "$LUMA"; then
+    ok "Code and rodata buffer limits fail cleanly without writing an output file"
+else
+    fail "Code and rodata buffer limits"
+fi
 if python3 "$ROOT/tests/cli/digest_lengths.py" "$LUMA"; then
     ok "SHA-1 and Base64 of every length"
 else
