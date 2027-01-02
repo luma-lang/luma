@@ -330,6 +330,8 @@
     shr eax, 16
     cmp eax, TY_OPT_BASE; jb .Lrve_unsupported
     cmp eax, TY_FN_BASE; jae .Lrve_unsupported
+    mov edi, eax; call rv_ty_owns_col
+    test eax, eax; jnz .Lrve_unsupported
     jmp .Lrvc_sb_new
 1:  # Set keys use integer or string equality.
     shr eax, 16

@@ -439,6 +439,8 @@ rv_emit_expr:
     jmp .Lrve_ret
 
 .Lrve_struct_lit:
+    mov edi, dword ptr [r12 + NODE_OFF_TYPE]; call rv_ty_owns_col
+    test eax, eax; jnz .Lrve_unsupported
     mov r13d, dword ptr [r12 + NODE_OFF_SYM]
     mov r14, qword ptr [r12 + NODE_OFF_A]
 1:  cmp r14, -1; je 3f
@@ -542,7 +544,11 @@ rv_emit_expr:
     test eax, eax; jnz .Lrve_unsupported
     xor edi, edi; call rv_emit_col_move
     jmp 12f
-11: call rv_emit_agg_copy
+11: push rdi
+    mov edi, ebx; call rv_ty_owns_col
+    pop rdi
+    test eax, eax; jnz .Lrve_unsupported
+    call rv_emit_agg_copy
 12: mov edi, r13d; mov esi, RV_T2; call rv_lea_var
 2:  mov edi, 0x13; xor esi, esi; mov edx, RV_T0; xor ecx, ecx; mov r8d, r14d; call rv_i
     RV_S 0x23, 3, RV_T2, RV_T0, 0

@@ -763,6 +763,51 @@ rv_emit_col_move:
     WORDS_END
     ret
 
+# rv_ty_owns_col_depth(edi=type, esi=depth) -> eax (1 if type is or transitively contains an owned collection)
+rv_ty_owns_col:
+    xor esi, esi
+rv_ty_owns_col_depth:
+    movzx ecx, dil
+    cmp ecx, TY_SB; jb 1f
+    cmp ecx, TY_SLICE_BASE; jae 1f
+    mov eax, 1
+    ret
+1:  cmp esi, 16; jae 9f
+    cmp ecx, TY_RES_BASE; jb 9f
+    cmp ecx, TY_STRUCT_BASE; jae 2f
+    push rbx; push r12
+    mov ebx, esi; inc ebx
+    sub ecx, TY_RES_BASE
+    shl rcx, RES_SHIFT
+    lea r12, [rip + g_results]
+    add r12, rcx
+    mov edi, dword ptr [r12 + RES_OFF_OK_TY]; mov esi, ebx; call rv_ty_owns_col_depth
+    test eax, eax; jnz 8f
+    mov edi, dword ptr [r12 + RES_OFF_ERR_TY]; mov esi, ebx; call rv_ty_owns_col_depth
+8:  pop r12; pop rbx
+    ret
+2:  cmp ecx, TY_ENUM_BASE; jae 9f
+    push rbx; push r12; push r13; push r14
+    mov r14d, esi; inc r14d
+    sub ecx, TY_STRUCT_BASE
+    shl rcx, STRUCT_SHIFT
+    lea rax, [rip + g_structs]
+    mov ebx, dword ptr [rax + rcx + STRUCT_OFF_FSTART]
+    mov r12d, dword ptr [rax + rcx + STRUCT_OFF_FCOUNT]
+    add r12d, ebx
+    lea r13, [rip + g_sfields]
+3:  cmp ebx, r12d; jae 4f
+    mov rax, rbx; shl rax, SFIELD_SHIFT
+    mov edi, dword ptr [r13 + rax + SFIELD_OFF_TYPE]
+    mov esi, r14d; call rv_ty_owns_col_depth
+    test eax, eax; jnz 5f
+    inc ebx; jmp 3b
+4:  xor eax, eax
+5:  pop r14; pop r13; pop r12; pop rbx
+    ret
+9:  xor eax, eax
+    ret
+
 # rv_res_col_mask(edi=type) -> eax: bit 0 = ok_ty is collection, bit 1 = err_ty is collection
 rv_res_col_mask:
     movzx ecx, dil
@@ -787,11 +832,13 @@ rv_node_is_byref:
 1:  cmp rdi, -1; je 9f
     shl rdi, NODE_SHIFT; add rdi, qword ptr [rip + g_nodes]
     mov ecx, dword ptr [rdi + NODE_OFF_KIND]
-    cmp ecx, NODE_TRY_OP; jne 2f
-    mov rdi, qword ptr [rdi + NODE_OFF_A]
+    cmp ecx, NODE_TRY_OP; je 10f
+    cmp ecx, NODE_FIELD; jne 2f
+10: mov rdi, qword ptr [rdi + NODE_OFF_A]
     jmp 1b
-2:  cmp ecx, NODE_IDENT; jne 9f
-    mov edi, dword ptr [rdi + NODE_OFF_SYM]
+2:  cmp ecx, NODE_IDENT; je 20f
+    cmp ecx, NODE_INDEX; jne 9f
+20: mov edi, dword ptr [rdi + NODE_OFF_SYM]
     call rv_var_type
     test eax, VMETA_BYREF; jz 9f
     mov eax, 1
