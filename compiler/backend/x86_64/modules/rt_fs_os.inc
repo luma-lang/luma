@@ -157,9 +157,9 @@
         mov r15d, 17                        # pread64
     .endif
     test rax, rax
-    jns 3f
-    mov r13d, 4096                          # pipe/proc fallback cap
-    xor r15d, r15d                          # read on a non-seekable descriptor
+    jg 3f
+    mov r13d, 0xFF01                        # pipe/proc/zero-size fallback cap (+1 to detect >0xFF00, #197)
+    xor r15d, r15d                          # read on a non-seekable or zero-size descriptor
     jmp 4f
 3:  mov r13, rax                            # file size
     .if \is_mac
@@ -175,6 +175,27 @@
     .endif
     cmp r13, 0xFF00
     jbe 4f
+    # Directories on Linux tmpfs/ext4 return LONG_MAX from lseek(SEEK_END);
+    # probe with a 1-byte read/pread so directories report EISDIR instead of EFBIG.
+    sub rsp, 16
+    mov rdi, rbx
+    mov rsi, rsp
+    mov edx, 1
+    .if \is_mac
+    35: mov eax, 0x02000003                 # read
+        syscall
+        jnc 36f
+        neg rax
+    36:
+    .else
+    35: xor r10d, r10d                      # offset 0
+        mov eax, r15d                       # pread64
+        syscall
+    .endif
+    cmp rax, -4; je 35b
+    add rsp, 16
+    test rax, rax
+    js 7f                                   # preserve read error (e.g. -EISDIR)
     mov rax, -27                            # EFBIG
     jmp 7f
 4:  X64_FILE_BUFFER \pfx\()_fs_rf_pa, \pfx\()_fs_rf_grow
@@ -205,7 +226,11 @@
     jz 6f
     add r15, rax
     jmp 5b
-6:  mov byte ptr [r14 + r15], 0
+6:  cmp r15, 0xFF00
+    jbe 61f
+    mov rax, -27                            # EFBIG (#197)
+    jmp 7f
+61: mov byte ptr [r14 + r15], 0
     xor eax, eax
 7:  mov r15, rax                            # preserve the first error
     mov rdi, rbx
@@ -271,6 +296,9 @@
         lea rsi, [r14 + r8]
         mov rdx, r15
         sub rdx, r8
+        mov eax, 0x7ffff000
+        cmp rdx, rax
+        cmova rdx, rax
         mov eax, 0x02000004                 # write
         syscall
         jnc 3f
@@ -500,7 +528,10 @@ X64_FS_HELPERS .Lmac, 1
 
 # Convert a complete UTF-8 path. Reject malformed input or a path that
 # won't fit, preserving the Win32 error code for the caller.
-.macro WIN_PATH src, pos, cap, patch
+# long_mode: 1 = prepend \\?\ or \\?\UNC\ for canonical absolute paths >= 248 chars (#730),
+#            2 = same unless dword ptr [rsp + 56] == 3 (leave os.chdir out),
+#            0 = convert only (no long-path prefixing).
+.macro WIN_PATH src, pos, cap, patch, long_mode=1
     mov r8, \src
     mov r9d, -1
     mov ecx, 65001                          # CP_UTF8
@@ -511,6 +542,68 @@ X64_FS_HELPERS .Lmac, 1
     .byte 0xFF, 0x15; .long 0
 \patch:
     test eax, eax
+.if \long_mode
+    jz 99f
+    .if \long_mode == 2
+        cmp dword ptr [rsp + 56], 3         # leave os.chdir out (#730)
+        je 99f
+    .endif
+    cmp eax, 249                            # >= 248 UTF-16 code units + NUL (#730)
+    jb 99f
+    lea rcx, [rsp + \pos]
+    # Already has \\?\ or \\.\ device prefix -> leave unchanged
+    cmp word ptr [rcx + 0], 92; jne 92f
+    cmp word ptr [rcx + 2], 92; jne 92f
+    cmp word ptr [rcx + 6], 92; jne 91f
+    cmp word ptr [rcx + 4], 63; je 99f      # \\?\
+    cmp word ptr [rcx + 4], 46; je 99f      # \\.\
+91: # UNC path \\server\... -> \\?\UNC\server\... (+6 wchars, replace leading \\)
+    cmp eax, \cap - 6
+    ja 99f
+    mov edx, eax
+911: dec edx
+    cmp edx, 2
+    jb 912f
+    movzx r8d, word ptr [rcx + rdx * 2]
+    cmp r8w, 47                             # '/' -> '\'
+    jne 913f
+    mov r8d, 92
+913: mov word ptr [rcx + rdx * 2 + 12], r8w
+    jmp 911b
+912: mov word ptr [rcx + 0],  92            # '\'
+    mov word ptr [rcx + 2],  92             # '\'
+    mov word ptr [rcx + 4],  63             # '?'
+    mov word ptr [rcx + 6],  92             # '\'
+    mov word ptr [rcx + 8],  85             # 'U'
+    mov word ptr [rcx + 10], 78             # 'N'
+    mov word ptr [rcx + 12], 67             # 'C'
+    mov word ptr [rcx + 14], 92             # '\'
+    add eax, 6
+    jmp 99f
+92: # Drive absolute path X:\... or X:/... -> \\?\X:\... (+4 wchars)
+    cmp word ptr [rcx + 2], 58              # ':'
+    jne 99f
+    movzx r8d, word ptr [rcx + 4]
+    cmp r8w, 92; je 921f                    # '\'
+    cmp r8w, 47; jne 99f                    # '/'
+921: cmp eax, \cap - 4
+    ja 99f
+    mov edx, eax
+922: dec edx
+    js 924f
+    movzx r8d, word ptr [rcx + rdx * 2]
+    cmp r8w, 47                             # '/' -> '\'
+    jne 923f
+    mov r8d, 92
+923: mov word ptr [rcx + rdx * 2 + 8], r8w
+    jmp 922b
+924: mov word ptr [rcx + 0], 92             # '\'
+    mov word ptr [rcx + 2], 92              # '\'
+    mov word ptr [rcx + 4], 63              # '?'
+    mov word ptr [rcx + 6], 92              # '\'
+    add eax, 4
+99: test eax, eax
+.endif
 .endm
 
 # Convert a terminated UTF-16 name to the supplied UTF-8 buffer.
@@ -553,6 +646,7 @@ X64_FS_HELPERS .Lmac, 1
 .Lwfrf_p_cf:
     mov rbx, rax
     cmp rbx, -1; je 7f
+    mov dword ptr [rsp + 56], 0
     mov rcx, rbx
     lea rdx, [rsp + 56]
     .byte 0xFF, 0x15
@@ -563,7 +657,7 @@ X64_FS_HELPERS .Lmac, 1
     .byte 0xFF, 0x15; .long 0
 .Lwfrf_p_size_err:
     test eax, eax; jnz 8f                  # 0xffffffff can be a valid size
-1:  mov eax, 27
+1:  mov eax, 223                            # ERROR_FILE_TOO_LARGE
     cmp dword ptr [rsp + 56], 0; jne 8f
     cmp r13d, 0xFF00; ja 8f
     X64_FILE_BUFFER .Lwfrf_p_al, .Lwfrf_p_grow
@@ -683,11 +777,12 @@ X64_FS_HELPERS .Lmac, 1
 .Llin_fs_raw_start:
     mov r8, rsi                             # caller's byte buffer
     mov r9, rdx                             # capacity or requested byte count
+    test r9, r9; js 8f                      # negative length -> -EINVAL
     test rcx, rcx; jnz 5f
     xor esi, esi
 1:  mov eax, 2; syscall                     # open(path, O_RDONLY)
     cmp rax, -4; je 1b
-    test rax, rax; js 8f
+    test rax, rax; js 9f                    # return -errno (#732)
     mov rdi, rax
     mov rsi, r8
     test rdx, rdx; jz 3f
@@ -699,28 +794,36 @@ X64_FS_HELPERS .Lmac, 1
     sub rdx, rax
     jnz 2b
 3:  mov eax, 3; syscall
-    test rax, rax; js 8f
+    test rax, rax; js 9f                    # return -errno (#732)
     mov rax, r9; sub rax, rdx
     ret
-4:  mov eax, 3; syscall
-    jmp 8f
+4:  mov r8, rax                             # preserve -errno across close (#732)
+    mov eax, 3; syscall
+    mov rax, r8
+    ret
 5:  mov rsi, rdi
     mov r10, rcx
     X64_LINUX_WRITE_FILE
-    test rax, rax; jns 9f
-8:  mov rax, -1
+    ret                                     # rax = len or -errno (#732)
+8:  mov rax, -22                            # -EINVAL
 9:  ret
 .Llin_fs_raw_end:
 
 .Lmac_fs_raw_start:
     push rbx; push r12; push r13; push r14
     mov r12, rsi; mov r13, rdx; mov r14, rcx
-    test r14, r14; jnz 5f
-    mov eax, 0x2000005; xor esi, esi; xor edx, edx; syscall
-    jc 8f
-    mov rbx, rax; xor r14d, r14d
+    test r13, r13; jns 0f
+    mov eax, 22; jmp 8f                     # -EINVAL
+0:  test r14, r14; jnz 5f
+41: mov eax, 0x2000005; xor esi, esi; xor edx, edx; syscall
+    jnc 42f
+    cmp eax, 4; je 41b
+    jmp 8f
+42: mov rbx, rax; xor r14d, r14d
 1:  cmp r14, r13; jae 2f
-    mov eax, 0x2000003; mov rdi, rbx; lea rsi, [r12 + r14]; mov rdx, r13; sub rdx, r14; syscall
+    mov rdi, rbx; lea rsi, [r12 + r14]; mov rdx, r13; sub rdx, r14
+    mov eax, 0x7ffff000; cmp rdx, rax; cmova rdx, rax
+    mov eax, 0x2000003; syscall
     jnc 11f
     cmp eax, 4; je 1b
     jmp 71f
@@ -731,20 +834,27 @@ X64_FS_HELPERS .Lmac, 1
     jc 8f
     mov rax, r14; jmp 9f
 5:  mov eax, 0x2000005; mov esi, 0x601; mov rdx, r14; syscall
-    jc 8f
-    mov rbx, rax; xor r14d, r14d
+    jnc 51f
+    cmp eax, 4; je 5b
+    jmp 8f
+51: mov rbx, rax; xor r14d, r14d
 6:  cmp r14, r13; jae 7f
-    mov eax, 0x2000004; mov rdi, rbx; lea rsi, [r12 + r14]; mov rdx, r13; sub rdx, r14; syscall
+    mov rdi, rbx; lea rsi, [r12 + r14]; mov rdx, r13; sub rdx, r14
+    mov eax, 0x7ffff000; cmp rdx, rax; cmova rdx, rax
+    mov eax, 0x2000004; syscall
     jnc 61f
     cmp eax, 4; je 6b
     jmp 71f
-61: test rax, rax; jz 71f
+61: test rax, rax; jz 70f
     add r14, rax; jmp 6b
 7:  mov eax, 0x2000006; mov rdi, rbx; syscall
     jc 8f
     mov rax, r14; jmp 9f
-71: mov eax, 0x2000006; mov rdi, rbx; syscall
-8:  mov rax, -1
+70: mov eax, 5                              # EIO: stalled write
+71: mov r12, rax                            # preserve errno across close (#732)
+    mov eax, 0x2000006; mov rdi, rbx; syscall
+    mov rax, r12
+8:  neg rax                                 # return -errno (#732)
 9:  pop r14; pop r13; pop r12; pop rbx; ret
 .Lmac_fs_raw_end:
 
@@ -752,9 +862,11 @@ X64_FS_HELPERS .Lmac, 1
     push rbp; mov rbp, rsp
     push rbx; push r12; push r13; push r14
     mov r12, rsi; mov r13, rdx; mov r14, rcx
+    mov rbx, -1
     and rsp, -16
-    test r13, r13; js 8f
-    WIN_PATH_SPACE
+    test r13, r13; jns 0f
+    mov rax, -87; jmp 9f                    # -ERROR_INVALID_PARAMETER
+0:  WIN_PATH_SPACE
     sub rsp, 64
     WIN_PATH rdi, 64, 32768, .Lwfraw_p_wide
     jz 8f
@@ -778,26 +890,37 @@ X64_FS_HELPERS .Lmac, 1
     test r14, r14; jnz 4f
     .byte 0xFF, 0x15; .long 0
 .Lwfraw_p_rf:
-    test eax, eax; jnz 5f
-    .byte 0xFF, 0x15; .long 0
-.Lwfraw_p_gle:
-    cmp eax, 109; je 7f                     # ERROR_BROKEN_PIPE is EOF
-    jmp 6f
+    test eax, eax; jz 8f
+    jmp 5f
 4:  .byte 0xFF, 0x15; .long 0
 .Lwfraw_p_wf:
-5:  test eax, eax; jz 6f
-    mov eax, dword ptr [rsp + 56]
+    test eax, eax; jz 8f
+5:  mov eax, dword ptr [rsp + 56]
     test eax, eax; jnz 51f
     test r14, r14; jz 7f                    # EOF; a stalled write fails
-6:  mov rdi, -1; jmp 7f
+    mov rdi, -29; jmp 7f                    # -ERROR_WRITE_FAULT
 51: add rdi, rax
     sub r13, rax; jnz 3b
 7:  mov rcx, rbx
+    mov rbx, -1
     .byte 0xFF, 0x15; .long 0
 .Lwfraw_p_ch:
-    test eax, eax; jz 8f
-    mov rax, rdi; jmp 9f
-8:  mov rax, -1
+    test rdi, rdi; js 71f                   # preserve error captured before CloseHandle (#732)
+    test eax, eax; jz 8f                    # CloseHandle failed -> -GetLastError()
+71: mov rax, rdi; jmp 9f
+8:  .byte 0xFF, 0x15; .long 0
+.Lwfraw_p_gle:
+    cmp rbx, -1; je 82f                     # no open handle (WIN_PATH / CreateFileW / CloseHandle)
+    test r14, r14; jnz 81f                  # write mode: ERROR_BROKEN_PIPE is an error
+    cmp eax, 109; je 7b                     # ERROR_BROKEN_PIPE is EOF on read
+81: test eax, eax; jnz 811f
+    mov eax, 1
+811: neg rax
+    mov rdi, rax                            # save -GetLastError() before CloseHandle (#732)
+    jmp 7b
+82: test eax, eax; jnz 821f
+    mov eax, 1
+821: neg rax
 9:  lea rsp, [rbp - 32]
     pop r14; pop r13; pop r12; pop rbx; pop rbp; ret
 .Lwin_fs_raw_end:
@@ -950,7 +1073,7 @@ win64_split_args:
     ret
 .Lwin_save_end:
 
-# os.env(rdi=name, rsi=out_opt) on Windows: GetEnvironmentVariableA
+# os.env(rdi=name, rsi=out_opt) on Windows: UTF-8 <-> UTF-16 via GetEnvironmentVariableW (#210)
 .Lwin_os_ev_start:
     push rbp
     mov rbp, rsp
@@ -958,11 +1081,16 @@ win64_split_args:
     push r13
     push r14
     push r15
-    mov r12, rdi                            # name
     mov r13, rsi                            # out_opt
     and rsp, -16
-    sub rsp, 32
-    mov rcx, r12
+    WIN_PATH_SPACE                          # 32768 wchars: value buffer at [rsp + 64 + 65536]
+    WIN_PATH_SPACE                          # 32768 wchars: name buffer at [rsp + 64]
+    sub rsp, 64
+    WIN_PATH rdi, 64, 32768, .Lwoev_p_wide, 0
+    jz 8f
+    # Pass 1: probe existence & required UTF-16 length (incl NUL).
+    # Returns 0 if unset, 1 if set to "", or len+1 otherwise.
+    lea rcx, [rsp + 64]
     xor edx, edx
     xor r8d, r8d
     .byte 0xFF, 0x15
@@ -970,18 +1098,34 @@ win64_split_args:
 .Lwoev_p_ge1:
     test eax, eax
     jz 8f
-    mov r14d, eax                           # needed size incl NUL
-    mov edi, eax
-    .byte 0xE8
-    .long 0
-.Lwoev_p_al:
-    mov r15, rax                            # save buf across GetEnvironmentVariableA
-    mov rcx, r12
-    mov rdx, r15
-    mov r8d, r14d
+    cmp eax, 32768
+    ja 8f
+    mov r14d, eax                           # needed wchars incl NUL (>= 1)
+    # Pass 2: read UTF-16 value into [rsp + 64 + 65536]
+    lea rcx, [rsp + 64]
+    lea rdx, [rsp + 64 + 65536]
+    mov r8d, 32768
     .byte 0xFF, 0x15
     .long 0
 .Lwoev_p_ge2:
+    cmp eax, 32768
+    jae 8f
+    test eax, eax
+    jnz 1f
+    cmp r14d, 1                             # empty value "" returns 0 in pass 2
+    jne 8f
+    mov word ptr [rsp + 64 + 65536], 0
+1:  lea r14d, [rax + rax * 2 + 1]           # worst-case UTF-8 bytes incl NUL (3*wchars + 1)
+    mov edi, r14d
+    .byte 0xE8
+    .long 0
+.Lwoev_p_al:
+    mov r15, rax                            # save UTF-8 buf across WideCharToMultiByte
+    lea r8, [rsp + 64 + 65536]
+    mov qword ptr [rsp + 32], r15
+    mov qword ptr [rsp + 40], r14
+    WIN_NAME .Lwoev_p_utf8
+    jz 8f
     mov qword ptr [r13], 1
     mov qword ptr [r13 + 8], r15
     jmp 9f
@@ -997,15 +1141,22 @@ win64_split_args:
     ret
 .Lwin_os_ev_end:
 
-# os.nowMs() on Windows: GetTickCount64()
+# os.nowMs() on Windows: GetSystemTimeAsFileTime -> Unix epoch milliseconds
 .Lwin_os_nm_start:
     push rbp
     mov rbp, rsp
     and rsp, -16
-    sub rsp, 32
+    sub rsp, 48
+    lea rcx, [rsp + 32]
     .byte 0xFF, 0x15
     .long 0
 .Lwonm_p_gtc:
+    mov rax, qword ptr [rsp + 32]
+    movabs rcx, 116444736000000000
+    sub rax, rcx
+    xor edx, edx
+    mov ecx, 10000
+    div rcx
     mov rsp, rbp
     pop rbp
     ret
@@ -1024,57 +1175,89 @@ win64_split_args:
 # --- Extended "fs" & "os" Runtime Helpers (v0.8: dirs, stat, pid, sleepMs, cwd, chdir, exec, execOutput) ---
 
 # HELPER_FS_PATH_OP(rdi=p1, rsi=p2, rdx=out_res, ecx=op: 0=mkdir, 1=rmdir, 2=rename, 3=chdir) -> rax=out_res
-.Llin_fs_path_start:
-    mov r8, rdx
+# Shared macro for Linux (0), macOS (1), FreeBSD (2) (#381)
+.macro X64_FS_PATH_HELPER pfx, os_kind
+\pfx\()_fs_path_start:
+    .if \os_kind == 2
+        push rbx
+        mov rbx, rdx                        # FreeBSD syscall zeroes r8
+    .else
+        mov r8, rdx
+    .endif
     cmp ecx, 0; je 0f
     cmp ecx, 1; je 1f
     cmp ecx, 2; je 2f
-    mov eax, 80                             # SYS_chdir
+    .if \os_kind == 0
+        mov eax, 80                         # SYS_chdir
+    .elseif \os_kind == 1
+        mov eax, 0x0200000C                 # macOS chdir
+    .else
+        mov eax, 12                         # FreeBSD SYS_chdir
+    .endif
     jmp 4f
 0:  mov esi, 0755
-    mov eax, 83                             # SYS_mkdir
+    .if \os_kind == 0
+        mov eax, 83                         # SYS_mkdir
+    .elseif \os_kind == 1
+        mov eax, 0x02000088                 # macOS mkdir
+    .else
+        mov eax, 136                        # FreeBSD SYS_mkdir
+    .endif
     jmp 4f
-1:  mov eax, 84                             # SYS_rmdir
+1:
+    .if \os_kind == 0
+        mov eax, 84                         # SYS_rmdir
+    .elseif \os_kind == 1
+        mov eax, 0x02000089                 # macOS rmdir
+    .else
+        mov eax, 137                        # FreeBSD SYS_rmdir
+    .endif
     jmp 4f
-2:  mov eax, 82                             # SYS_rename
+2:
+    .if \os_kind == 0
+        mov eax, 82                         # SYS_rename
+    .elseif \os_kind == 1
+        mov eax, 0x02000080                 # macOS rename
+    .else
+        mov eax, 128                        # FreeBSD SYS_rename
+    .endif
 4:  syscall
-    test rax, rax
-    js 5f
-    mov qword ptr [r8], 0
-    mov qword ptr [r8 + 8], 0
-    mov rax, r8
-    ret
-5:  neg rax
-    mov qword ptr [r8], 1
-    mov qword ptr [r8 + 8], rax
-    mov rax, r8
-    ret
-.Llin_fs_path_end:
+    .if \os_kind == 0
+        test rax, rax
+        js 5f
+    .else
+        jc 5f
+    .endif
+    .if \os_kind == 2
+        mov qword ptr [rbx], 0
+        mov qword ptr [rbx + 8], 0
+        mov rax, rbx
+        pop rbx
+        ret
+    5:  mov qword ptr [rbx], 1
+        mov qword ptr [rbx + 8], rax
+        mov rax, rbx
+        pop rbx
+        ret
+    .else
+        mov qword ptr [r8], 0
+        mov qword ptr [r8 + 8], 0
+        mov rax, r8
+        ret
+    5:
+        .if \os_kind == 0
+            neg rax
+        .endif
+        mov qword ptr [r8], 1
+        mov qword ptr [r8 + 8], rax
+        mov rax, r8
+        ret
+    .endif
+\pfx\()_fs_path_end:
+.endm
 
-.Lmac_fs_path_start:
-    mov r8, rdx
-    cmp ecx, 0; je 0f
-    cmp ecx, 1; je 1f
-    cmp ecx, 2; je 2f
-    mov eax, 0x0200000C                     # macOS chdir
-    jmp 4f
-0:  mov esi, 0755
-    mov eax, 0x02000088                     # macOS mkdir
-    jmp 4f
-1:  mov eax, 0x02000089                     # macOS rmdir
-    jmp 4f
-2:  mov eax, 0x02000080                     # macOS rename
-4:  syscall
-    jc 5f
-    mov qword ptr [r8], 0
-    mov qword ptr [r8 + 8], 0
-    mov rax, r8
-    ret
-5:  mov qword ptr [r8], 1
-    mov qword ptr [r8 + 8], rax
-    mov rax, r8
-    ret
-.Lmac_fs_path_end:
+X64_FS_PATH_HELPER .Llin, 0
+X64_FS_PATH_HELPER .Lmac, 1
 
 .Lwin_fs_path_start:
     push rbp
@@ -1085,7 +1268,7 @@ win64_split_args:
     WIN_PATH_SPACE
     sub rsp, 64
     mov dword ptr [rsp + 56], ecx
-    WIN_PATH rdi, 64, 32768, .Lwfpo_p_wide
+    WIN_PATH rdi, 64, 32768, .Lwfpo_p_wide, 2
     jz 5f
     lea rcx, [rsp + 64]
     mov eax, dword ptr [rsp + 56]
@@ -1107,6 +1290,7 @@ win64_split_args:
     jz 5f
     lea rcx, [rsp + 65536 + 64]
     lea rdx, [rsp + 64]
+    mov r8d, 1                              # MOVEFILE_REPLACE_EXISTING (#169)
     .byte 0xFF, 0x15; .long 0
 .Lwfpo_p_mv:
 4:  test eax, eax
@@ -1203,6 +1387,7 @@ X64_FS_STAT .Lfbsd, 2, 232, 24, 112
     push r13
     mov r12, rsi
     mov r13d, edx
+    mov rbx, -1
     and rsp, -16
     WIN_PATH_SPACE
     sub rsp, 64
@@ -1241,19 +1426,25 @@ X64_FS_STAT .Lfbsd, 2, 232, 24, 112
     .byte 0xFF, 0x15; .long 0
 .Lwfso_p_gfs:
     mov r13d, eax
-    mov eax, dword ptr [rsp + 56]
+    cmp eax, -1; je 8f
+4:  mov eax, dword ptr [rsp + 56]
     shl rax, 32
     or r13, rax
-    mov rcx, rbx
-    .byte 0xFF, 0x15; .long 0
-.Lwfso_p_ch:
     mov qword ptr [r12], 0
     mov qword ptr [r12 + 8], r13
+5:  mov rcx, rbx
+    .byte 0xFF, 0x15; .long 0
+.Lwfso_p_ch:
     mov rax, r12
     jmp 9f
 8:  .byte 0xFF, 0x15; .long 0
 .Lwfso_p_gle:
+    cmp rbx, -1; je 82f
+    test eax, eax; jz 4b                    # 0xFFFFFFFF with GetLastError()==0 is a valid size
     mov qword ptr [r12], 1
+    mov qword ptr [r12 + 8], rax
+    jmp 5b
+82: mov qword ptr [r12], 1
     mov qword ptr [r12 + 8], rax
     mov rax, r12
     jmp 9f
@@ -1389,12 +1580,21 @@ X64_FS_LIST_DIR .Lfbsd, 0x020000, 5,          554,        6,          24, 1
     mov qword ptr [r12], 0
     mov qword ptr [r12 + 8], 0
     mov qword ptr [r12 + 16], 0
+    cmp byte ptr [rdi], 0                   # empty path -> empty list (#624)
+    je .Lwfld_done
     WIN_PATH rdi, 656, 32766, .Lwfld_p_wide
     jz .Lwfld_done
+    mov eax, eax
     lea rcx, [rsp + 656]
+    cmp word ptr [rcx + rax * 2 - 4], 92    # avoid duplicate '\' when path ends with '\' or '/' (#624)
+    je 1f
+    cmp word ptr [rcx + rax * 2 - 4], 47
+    je 1f
     mov word ptr [rcx + rax * 2 - 2], 92
     mov dword ptr [rcx + rax * 2], '*'
-    lea rdx, [rsp + 64]
+    jmp 2f
+1:  mov dword ptr [rcx + rax * 2 - 2], '*'
+2:  lea rdx, [rsp + 64]
     .byte 0xFF, 0x15; .long 0
 .Lwfld_p_ff:
     cmp rax, -1
@@ -1562,23 +1762,41 @@ X64_FS_LIST_DIR .Lfbsd, 0x020000, 5,          554,        6,          24, 1
     ret
 1:  test rdi, rdi
     jle 19f
-    sub rsp, 24
+    sub rsp, 40
     mov rax, rdi
     xor edx, edx
     mov ecx, 1000
     div rcx
     imul edx, edx, 1000
-    mov qword ptr [rsp], rax
+    mov qword ptr [rsp + 16], rax           # rem_sec
+    mov qword ptr [rsp + 24], rdx           # rem_usec
+    # macOS select() rejects tv_sec > 100000000; sleep in 100M-second chunks (#650)
+11: mov rax, qword ptr [rsp + 16]
+    mov rdx, qword ptr [rsp + 24]
+    mov r9d, 100000000
+    cmp rax, r9
+    jb 12f
+    sub rax, r9
+    mov qword ptr [rsp + 16], rax
+    mov qword ptr [rsp], r9
+    mov qword ptr [rsp + 8], 0
+    jmp 13f
+12: mov qword ptr [rsp], rax
     mov dword ptr [rsp + 8], edx
     mov dword ptr [rsp + 12], 0
-    xor edi, edi
+    mov qword ptr [rsp + 16], 0
+    mov qword ptr [rsp + 24], 0
+13: xor edi, edi
     xor esi, esi
     xor edx, edx
     xor r10d, r10d
     mov r8, rsp
     mov eax, 0x0200005D                     # macOS select
     syscall
-    add rsp, 24
+    mov rax, qword ptr [rsp + 16]
+    or rax, qword ptr [rsp + 24]
+    jnz 11b
+    add rsp, 40
 19: ret
 .Lmom_dot: .asciz "."
 .Lmac_os_misc_end:
@@ -1626,12 +1844,21 @@ X64_FS_LIST_DIR .Lfbsd, 0x020000, 5,          554,        6,          24, 1
     jle 19f
     push rbp
     mov rbp, rsp
+    push rbx
+    mov rbx, rdi                            # 64-bit remaining ms (#625)
     and rsp, -16
     sub rsp, 32
-    mov ecx, edi
+11: mov ecx, 0x7FFFFFFF
+    cmp rbx, rcx
+    cmovbe rcx, rbx
+    sub rbx, rcx
     .byte 0xFF, 0x15; .long 0
 .Lwom_p_slp:
-    leave
+    test rbx, rbx
+    jnz 11b
+    lea rsp, [rbp - 8]
+    pop rbx
+    pop rbp
 19: ret
 .Lwin_os_misc_end:
 
@@ -1647,7 +1874,7 @@ X64_FS_LIST_DIR .Lfbsd, 0x020000, 5,          554,        6,          24, 1
     push r14
     push r15
     sub rsp, 4216                           # 5*8+4216=4256 (rsp%16==0)
-    # [rbp-48]=pipe_fds[2], [rbp-56]=wstatus, [rbp-88..rbp-65]=sb(24B), [rbp-120..rbp-89]=argv[4], [rsp..rsp+4096]=chunk
+    # [rbp-48]=pipe_fds[2], [rbp-56]=wstatus, [rbp-64]=saw_nul, [rbp-88..rbp-65]=sb(24B), [rbp-120..rbp-89]=argv[4], [rsp..rsp+4096]=chunk
     mov r12, rdi                            # cmd
     mov r13, rsi                            # out_res
     mov r14d, edx                           # op
@@ -1656,6 +1883,7 @@ X64_FS_LIST_DIR .Lfbsd, 0x020000, 5,          554,        6,          24, 1
     mov qword ptr [rbp - 88], 0
     mov qword ptr [rbp - 80], 0
     mov qword ptr [rbp - 72], 0
+    mov qword ptr [rbp - 64], 0             # saw_nul = 0 (#651)
     .if \mode == 0
         lea rdi, [rbp - 48]
         mov eax, 22                         # Linux SYS_pipe
@@ -1752,11 +1980,18 @@ X64_FS_LIST_DIR .Lfbsd, 0x020000, 5,          554,        6,          24, 1
     .endif
     test rax, rax
     jle \pfx\()_oe_rd_done
+    mov r12, rax                            # nread (#651)
+    mov r15, qword ptr [rbp - 80]           # old sb.len
     mov byte ptr [rsp + rax], 0
     lea rdi, [rbp - 88]                     # &sb
     mov rsi, rsp
     .byte 0xE8; .long 0
 \pfx\()_oe_p_sba:
+    mov rax, qword ptr [rbp - 80]           # new sb.len
+    sub rax, r15                            # appended bytes
+    cmp rax, r12                            # appended == nread?
+    je \pfx\()_oe_rd
+    mov qword ptr [rbp - 64], 1             # saw_nul = 1 (#651)
     jmp \pfx\()_oe_rd
 \pfx\()_oe_rd_done:
     mov edi, dword ptr [rbp - 48]           # close rd_fd
@@ -1791,7 +2026,11 @@ X64_FS_LIST_DIR .Lfbsd, 0x020000, 5,          554,        6,          24, 1
     mov r15, rax                            # exit code
     test r15, r15
     jnz \pfx\()_oe_out_err
-    lea rdi, [rbp - 88]
+    cmp qword ptr [rbp - 64], 0             # embedded NUL -> err(22) EINVAL (#651)
+    je 4f
+    mov r15d, 22
+    jmp \pfx\()_oe_out_err
+4:  lea rdi, [rbp - 88]
     .byte 0xE8; .long 0
 \pfx\()_oe_p_sbt:
     mov r12, rax
@@ -1857,6 +2096,7 @@ X64_OS_EXEC .Lfbsd, 2, 6,          90,         59,         1,          3,       
 2:
 .Lmac_fork_end:
 
+# Windows os.exec / os.execOutput via UTF-16 CreateProcessW (#560)
 .Lwin_os_exec_start:
     push rbp
     mov rbp, rsp
@@ -1865,40 +2105,29 @@ X64_OS_EXEC .Lfbsd, 2, 6,          90,         59,         1,          3,       
     push r13
     push r14
     push r15
-    sub rsp, 1376
-    and rsp, -16                            # rsp%16==0, < 4KB, disjoint from [rbp-1280]
-    # [rbp-64..41]=sb(24B), [rbp-88..65]=pi(24B), [rbp-192..89]=si(104B), [rbp-216..193]=sa(24B)
+    sub rsp, 1280                           # < 4KB; locals live in [rbp-1280..rbp-41]
+    and rsp, -16                            # rsp%16==0, strictly below [rbp-1280]
+    WIN_PATH_SPACE                          # 65536B (32768 wchars) writable cmdline at [rsp + 96]
+    sub rsp, 96                             # [rsp+0x00..0x1f]=shadow, [rsp+0x20..0x4f]=args 5..10
+    # [rbp-64..41]=sb(24B), [rbp-88..65]=pi(24B), [rbp-192..89]=si(104B, STARTUPINFOW), [rbp-216..193]=sa(24B)
     # [rbp-224]=hRd, [rbp-232]=hWr, [rbp-240]=exitCode/nRead, [rbp-1280..256]=chunk(1024B)
-    mov r12, rdi                            # cmd
+    mov r12, rdi                            # cmd (UTF-8)
     mov r13, rsi                            # out_res
     mov r14d, edx                           # op
-    # Build "cmd.exe /c " + cmd via HELPER_STR_ALLOC
-    xor ecx, ecx
-1:  cmp byte ptr [r12 + rcx], 0
-    je 2f
-    inc rcx
-    jmp 1b
-2:  lea rdi, [rcx + 12]
-    push rcx
-    .byte 0xE8; .long 0
-.Lwoe_p_sa:
-    pop rcx
-    mov r15, rax                            # full cmdline
-    mov rdi, rax
+    xor ebx, ebx                            # saw_nul = 0 (#651)
+    # Build UTF-16 L"cmd.exe /c " + UTF-16(cmd) at [rsp + 96] (max 32768 wchars incl NUL)
+    lea rdi, [rsp + 96]
     lea rsi, [rip + .Lwoe_pfx]
-    push rcx
     mov ecx, 11
-    rep movsb
-    pop rcx
-    mov rsi, r12
-    inc rcx
-    rep movsb
+    rep movsw
+    WIN_PATH r12, 118, 32757, .Lwoe_p_wide, 0
+    jz .Lwoe_err
     # Zero si (104B), pi (24B), sb (24B)
     lea rdi, [rbp - 192]
     xor eax, eax
     mov ecx, 19                             # 152 bytes = 19 qwords
     rep stosq
-    mov dword ptr [rbp - 192], 104          # si.cb = 104
+    mov dword ptr [rbp - 192], 104          # si.cb = sizeof(STARTUPINFOW) = 104
     test r14d, r14d
     jz .Lwoe_spawn
     mov dword ptr [rbp - 216], 24           # sa.nLength
@@ -1930,7 +2159,7 @@ X64_OS_EXEC .Lfbsd, 2, 6,          90,         59,         1,          3,       
     mov qword ptr [rbp - 192 + 96], rax
 .Lwoe_spawn:
     xor ecx, ecx
-    mov rdx, r15                            # lpCommandLine
+    lea rdx, [rsp + 96]                     # lpCommandLine (writable UTF-16LE)
     xor r8d, r8d
     xor r9d, r9d
     mov qword ptr [rsp + 0x20], r14         # bInheritHandles = op
@@ -1964,11 +2193,18 @@ X64_OS_EXEC .Lfbsd, 2, 6,          90,         59,         1,          3,       
     mov eax, dword ptr [rbp - 240]
     test eax, eax
     jz .Lwoe_rd_done
+    mov r12d, eax                           # nread (#651)
+    mov r15, qword ptr [rbp - 56]           # old sb.len
     mov byte ptr [rbp - 1280 + rax], 0
     lea rdi, [rbp - 64]                     # &sb
     lea rsi, [rbp - 1280]
     .byte 0xE8; .long 0
 .Lwoe_p_sba:
+    mov rax, qword ptr [rbp - 56]           # new sb.len
+    sub rax, r15                            # appended bytes
+    cmp rax, r12                            # appended == nread?
+    je .Lwoe_rd
+    mov ebx, 1                              # saw_nul = 1 (#651)
     jmp .Lwoe_rd
 .Lwoe_rd_done:
     mov rcx, qword ptr [rbp - 224]          # CloseHandle(hRd)
@@ -1996,7 +2232,11 @@ X64_OS_EXEC .Lfbsd, 2, 6,          90,         59,         1,          3,       
     mov r15d, eax
     test r15d, r15d
     jnz .Lwoe_out_err
-    lea rdi, [rbp - 64]
+    test ebx, ebx                           # embedded NUL -> err(22) EINVAL (#651)
+    jz 4f
+    mov r15d, 22
+    jmp .Lwoe_out_err
+4:  lea rdi, [rbp - 64]
     .byte 0xE8; .long 0
 .Lwoe_p_sbt:
     mov r12, rax
@@ -2038,6 +2278,6 @@ X64_OS_EXEC .Lfbsd, 2, 6,          90,         59,         1,          3,       
     pop rbx
     pop rbp
     ret
-.Lwoe_pfx: .asciz "cmd.exe /c "
+.Lwoe_pfx: .short 99, 109, 100, 46, 101, 120, 101, 32, 47, 99, 32  # L"cmd.exe /c "
 .Lwin_os_exec_end:
 

@@ -60,8 +60,8 @@ luma new <name> --template embedded  # Create Cortex-M3 UART project for QEMU
 luma targets list                    # List full compiler targets and file formats
 luma package [--all-targets]         # archive one release executable per target
 luma build --all-targets [--release] # Linux host, standalone desktop project
-luma build [--release] [--libc glibc|musl] [--static] [--sysroot=DIR] [--no-overflow-checks] [--target T] [--lib | --obj | -c] [--single-core] [--tcp-spin N|auto] [-lLIB] [-LDIR] [--link FILE] [-o OUT] [FILE]
-luma run   [--release] [--no-overflow-checks] [--single-core] [--tcp-spin N|auto] [FILE] [-- ARGS...]
+luma build [--release] [--libc glibc|musl] [--static] [--sysroot=DIR] [--no-overflow-checks] [--no-bounds-checks] [--fast] [--target T] [--lib | --obj | -c] [--single-core] [--tcp-spin N|auto] [-lLIB] [-LDIR] [--link FILE] [-o OUT] [FILE]
+luma run   [--release] [--no-overflow-checks] [--no-bounds-checks] [--fast] [--single-core] [--tcp-spin N|auto] [FILE] [-- ARGS...]
 luma check [FILE]                    # Type & memory-safety check only
 luma test  [--single-core] [FILE]    # Discover & run @test / test_* functions in isolated processes
 luma fmt   [--check | --stdout] [FILE...]  # Format files or the project's src/main.lm
@@ -223,6 +223,18 @@ formatted result reaches this limit, in-place formatting leaves the source
 unchanged. `--stdout` and `--stdin` can still print a larger result if it
 fits the output buffer. Size and I/O errors return exit code 1.
 
+On Linux and macOS, the full compiler formats a changed source file by writing
+a temporary file in the same directory, checking the write and close, then
+renaming it over the original. This requires write access to the directory.
+The formatter follows symlinks and preserves mode bits. It refuses files with
+multiple hard links. Replacement changes the inode and may affect ownership,
+extended attributes and ACLs.
+
+On Linux x86-64, both formatters use the same operation as
+`fs.replaceBytes(path, bytes, count)`. It replaces an existing writable regular
+file and returns the number of bytes written. Failure, including an invalid
+count, returns `-1`.
+
 The [HTTP template](../../human/guide/getting-started.md#start-a-local-http-server)
 records a pinned Git dependency without fetching it. Run `luma install` inside
 the project before `luma test` or `luma run`. The server listens on `127.0.0.1:8080`.
@@ -246,6 +258,8 @@ luma help [COMMAND]                  # short help, or help for one command (same
 - `--lib` emits a native shared library (`.so`, default `libluma.so`) exporting `export "C"` symbols callable from C, Python (`ctypes`), or Rust.
 - `--release` keeps every overflow, bounds and division check but makes smaller binaries: runtime errors name the function (`in function 'f' (defined at file.lm:3)`) instead of the exact `file:line:col`.
 - `--no-overflow-checks` explicitly opts out of integer overflow traps (arithmetic wraps on overflow). Array/`Vec` bounds checks, division-by-zero checks and shift-range checks remain enabled.
+- `--no-bounds-checks` disables array bounds checks on ARM64 targets (`linux-arm64`, `macos-arm64`, `windows-arm64`, `freebsd-arm64`) in the full compiler and prints a warning to stderr. Safe code loses its memory-safety guarantee with this flag; non-ARM64 targets reject it with `E0501`.
+- `--fast` is shorthand for `--release --no-overflow-checks --no-bounds-checks` on ARM64 targets (`linux-arm64`, `macos-arm64`, `windows-arm64`, `freebsd-arm64`) in the full compiler. It prints the bounds-check warning to stderr and voids the memory-safety guarantee for safe code; non-ARM64 targets reject it with `E0501`.
 - `luma.toml` keys include `target`, `luma_version`, `[lib] entry` and `[dependencies]`, plus `[dependencies.native]` (`libs = [...]`, `paths = [...]`, auto-linked during `luma build` and `luma run`).
 
 ## Project editions
@@ -282,8 +296,11 @@ program output, diagnostics, runtime errors and libraries. See the
 [bootstrap guide](../../../compiler_selfhost/) for coverage by host.
 
 The self-hosted x86-64 and ARM64 backends enable optimizations with
-`--release`. They accept `--single-core` and `--no-overflow-checks`
-for compatibility. Integer overflow checks stay enabled on Linux.
+`--release`; on 32-bit targets (`linux-x86`, `windows-x86`, `linux-arm32`,
+`windows-arm32`), RISC-V (`riscv64`, `riscv32`), and `mbr`, `--release`
+has no effect and the compiler prints a note. They accept `--single-core`
+and `--no-overflow-checks` for compatibility. Integer overflow checks stay
+enabled on Linux.
 For Linux x86-64 and ARM64 programs, [runtime errors](errors.md#runtime-errors)
 give the source location in debug builds and the function name and
 definition in release builds. Bounds checks also report the index and length.

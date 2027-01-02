@@ -6,7 +6,7 @@
 .intel_syntax noprefix
 .include "compiler/common/defs.inc"
 
-.equ EXT_MAX_SECTIONS, 400
+.equ EXT_MAX_SECTIONS, 1024
 .equ EXT_SEC,     6                         # section table: after three counts
 .equ EXT_ENTRY,   6                         # bytes in one table entry
 .equ EXT_ALWAYS,  0x4000                    # bits in the alignment of a section

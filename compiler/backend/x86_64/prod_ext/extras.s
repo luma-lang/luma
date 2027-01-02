@@ -14,18 +14,22 @@
 # ============================================================================
 xpe_realtime_ms:
     sub rsp, 24
+    mov qword ptr [rsp], 0
+    mov qword ptr [rsp + 8], 0
+    cmp r15, 3
+    jae .Lxrtm_fail
     test r15, r15
     jz .Lxrtm_linux
-    # Darwin and FreeBSD: gettimeofday(tv, NULL) = syscall 116
+    # Darwin and FreeBSD: gettimeofday(tv, NULL, NULL) = syscall 116
     mov rdi, rsp
     xor esi, esi
+    xor edx, edx
     mov eax, 116
     cmp r15, 2
     je 1f
     or eax, 0x2000000
 1:  syscall
-    test rax, rax
-    js .Lxrtm_fail
+    jc .Lxrtm_fail
     mov r8, qword ptr [rsp]
     mov ecx, dword ptr [rsp + 8]
     imul r8, r8, 1000
@@ -169,9 +173,13 @@ xpe_uuid_empty:
 # ============================================================================
 .Lxpe_op_uuid_v4:
     sub rsp, 32
+    mov qword ptr [rsp], 0
+    mov qword ptr [rsp + 8], 0
     mov rdi, rsp
     mov esi, 16
     call xpe_getrandom
+    test rax, rax
+    jnz .Lxuv4_fail
     mov al, byte ptr [rsp + 6]
     and al, 0x0F
     or al, 0x40
@@ -187,6 +195,10 @@ xpe_uuid_empty:
     mov rsi, rax
     mov rdi, rsp
     call xpe_uuid_format
+    add rsp, 32
+    jmp .Lxpe_ret
+.Lxuv4_fail:
+    call xpe_uuid_empty
     add rsp, 32
     jmp .Lxpe_ret
 
@@ -223,9 +235,12 @@ xpe_uuid_empty:
     mov rcx, rbx; shr rcx, 8; and ecx, 15; or ecx, 0x70
     mov byte ptr [rsp + 6], cl
     mov byte ptr [rsp + 7], bl
+    mov qword ptr [rsp + 8], 0
     lea rdi, [rsp + 8]
     mov esi, 8
     call xpe_getrandom
+    test rax, rax
+    jnz .Lxuv7_fail
     mov al, byte ptr [rsp + 8]
     and al, 0x3F
     or al, 0x80
@@ -237,6 +252,10 @@ xpe_uuid_empty:
     mov rsi, rax
     mov rdi, rsp
     call xpe_uuid_format
+    add rsp, 32
+    jmp .Lxpe_ret
+.Lxuv7_fail:
+    call xpe_uuid_empty
     add rsp, 32
     jmp .Lxpe_ret
 
@@ -765,23 +784,42 @@ xpe_aes_cbc_apply:
     add rsp, 8
     mov r8, qword ptr [rsp + 32]
     movzx eax, byte ptr [r15 + r8 - 1]
-    cmp eax, 1
-    jb .Lcbc_fail
-    cmp eax, 16
-    ja .Lcbc_fail
+    # Constant-time PKCS#7 check: pad >= 1 && pad <= 16 && pad <= inlen
+    lea r9, [rax - 1]
+    shr r9, 63
+    mov ecx, 16
+    sub rcx, rax
+    shr rcx, 63
+    or r9, rcx
+    mov rcx, r8
+    sub rcx, rax
+    sbb rdx, rdx
+    or r9, rdx
+    lea r10, [r15 + r8 - 1]
     xor ecx, ecx
 .Lcbc_padv:
-    cmp rcx, rax
-    jae .Lcbc_padok
-    mov rdx, r8; sub rdx, rax; add rdx, rcx
-    cmp byte ptr [r15 + rdx], al
-    jne .Lcbc_fail
+    mov rdx, rcx
+    sub rdx, rax
+    sar rdx, 63
+    mov r11, r10
+    sub r11, rcx
+    movzx esi, byte ptr [r11]
+    xor rsi, rax
+    and rsi, rdx
+    or r9, rsi
     inc rcx
-    jmp .Lcbc_padv
-.Lcbc_padok:
+    cmp rcx, 16
+    jb .Lcbc_padv
+    test r9, r9
+    jnz .Lcbc_dec_fail
     sub r8, rax
     mov rax, r8
     jmp .Lcbc_ret
+.Lcbc_dec_fail:
+    mov rdi, r15
+    xor esi, esi
+    mov rdx, qword ptr [rsp + 32]
+    call xpe_memset
 .Lcbc_fail:
     mov rax, -1
 .Lcbc_ret:

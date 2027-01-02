@@ -12,6 +12,8 @@
 pe_realtime_ms:
     sub sp, sp, #16                 // {seconds, nanoseconds or microseconds}
     stp xzr, xzr, [sp]
+    cmp x22, #3
+    b.hs 4f
     mov x11, #1000
     cmp x22, #1
     b.eq 2f
@@ -34,6 +36,9 @@ pe_realtime_ms:
     ldr w10, [sp, #8]
 3:  udiv x10, x10, x11
     madd x0, x9, x11, x10           // zero if the clock failed
+    add sp, sp, #16
+    ret
+4:  mov x0, #0
     add sp, sp, #16
     ret
 
@@ -157,10 +162,12 @@ pe_uuid_empty:
 // ============================================================================
 .Lpe_op_uuid_v4:
     sub sp, sp, #48
+    stp xzr, xzr, [sp]
     mov x0, sp
     mov x1, #16
 
     bl pe_getrandom
+    cbnz x0, 8f
     ldrb w9, [sp, #6]
     and w9, w9, #0x0f
     orr w9, w9, #0x40
@@ -176,6 +183,9 @@ pe_uuid_empty:
     mov x1, x0
     mov x0, sp
     bl pe_uuid_format
+    add sp, sp, #48
+    b .Lpe_ret
+8:  bl pe_uuid_empty
     add sp, sp, #48
     b .Lpe_ret
 9:  add sp, sp, #48
@@ -219,10 +229,12 @@ pe_uuid_empty:
     orr x12, x12, #0x70
     strb w12, [sp, #6]
     strb w10, [sp, #7]
+    str xzr, [sp, #8]
     add x0, sp, #8
     mov x1, #8
 
     bl pe_getrandom
+    cbnz x0, 8f
     ldrb w9, [sp, #8]
     and w9, w9, #0x3f
     orr w9, w9, #0x80
@@ -234,6 +246,9 @@ pe_uuid_empty:
     mov x1, x0
     mov x0, sp
     bl pe_uuid_format
+    add sp, sp, #48
+    b .Lpe_ret
+8:  bl pe_uuid_empty
     add sp, sp, #48
     b .Lpe_ret
 9:  add sp, sp, #48
@@ -903,25 +918,37 @@ pe_aes_cbc_apply:
     ldr x8, [sp, #32]
     sub x9, x8, #1
     ldrb w10, [x23, x9]
-    cmp w10, #1
-    b.lo .Lacbc_fail
-    cmp w10, #16
-    b.hi .Lacbc_fail
-    mov x11, #0
-
+    // Constant-time PKCS#7 check: pad >= 1 && pad <= 16 && pad <= inlen
+    sub x11, x10, #1
+    lsr x11, x11, #63
+    mov x12, #16
+    sub x12, x12, x10
+    lsr x12, x12, #63
+    orr x11, x11, x12
+    subs xzr, x8, x10
+    cset x12, lo
+    orr x11, x11, x12
+    add x14, x23, x9
+    mov x12, #0
 .Lacbc_padv:
-    cmp x11, x10
-    b.hs .Lacbc_padok
-    sub x12, x8, x10
-    add x12, x12, x11
-    ldrb w13, [x23, x12]
-    cmp w13, w10
-    b.ne .Lacbc_fail
-    add x11, x11, #1
-    b .Lacbc_padv
-.Lacbc_padok:
+    sub x13, x12, x10
+    asr x13, x13, #63
+    sub x15, x14, x12
+    ldrb w16, [x15]
+    eor x16, x16, x10
+    and x16, x16, x13
+    orr x11, x11, x16
+    add x12, x12, #1
+    cmp x12, #16
+    b.lo .Lacbc_padv
+    cbnz x11, .Lacbc_dec_fail
     sub x0, x8, x10
     b .Lacbc_ret
+.Lacbc_dec_fail:
+    mov x0, x23
+    mov w1, #0
+    ldr x2, [sp, #32]
+    bl pe_memset
 .Lacbc_fail:
     mov x0, #-1
 .Lacbc_ret:
@@ -1108,6 +1135,42 @@ pe_aes_cbc_apply:
     ldp x12, x10, [x19, #16]
     cmp x9, x10
     csel x13, x9, x10, lo
+    cmp x13, #0
+    b.le 5f
+    // 128B unrolled NEON compare (strictly bounds-safe)
+10: subs x13, x13, #128
+    b.lo 11f
+    ldp q0, q1, [x11]
+    ldp q2, q3, [x11, #32]
+    ldp q16, q17, [x11, #64]
+    ldp q18, q19, [x11, #96]
+    ldp q4, q5, [x12]
+    ldp q6, q7, [x12, #32]
+    ldp q20, q21, [x12, #64]
+    ldp q22, q23, [x12, #96]
+    cmeq v0.16b, v0.16b, v4.16b
+    cmeq v1.16b, v1.16b, v5.16b
+    cmeq v2.16b, v2.16b, v6.16b
+    cmeq v3.16b, v3.16b, v7.16b
+    cmeq v16.16b, v16.16b, v20.16b
+    cmeq v17.16b, v17.16b, v21.16b
+    cmeq v18.16b, v18.16b, v22.16b
+    cmeq v19.16b, v19.16b, v23.16b
+    and v0.16b, v0.16b, v1.16b
+    and v2.16b, v2.16b, v3.16b
+    and v16.16b, v16.16b, v17.16b
+    and v18.16b, v18.16b, v19.16b
+    and v0.16b, v0.16b, v2.16b
+    and v16.16b, v16.16b, v18.16b
+    and v0.16b, v0.16b, v16.16b
+    uminv b0, v0.16b
+    fmov w14, s0
+    cmp w14, #0xff
+    b.ne 11f
+    add x11, x11, #128
+    add x12, x12, #128
+    b 10b
+11: add x13, x13, #128
 1:  subs x13, x13, #16
     b.lo 2f
     ldr q0, [x11], #16
@@ -1145,26 +1208,49 @@ pe_aes_cbc_apply:
     ldp x1, x10, [x19, #16]
     cmp x9, x10
     b.ne 9f
+    cmp x9, #0
+    b.le 8f
     movi v16.16b, #0
     mov x11, #0
-1:  subs x9, x9, #64
-    b.lo 2f
+    // 128B unrolled NEON constant-time equality (no early exit, strictly bounds-safe)
+10: subs x9, x9, #128
+    b.lo 11f
     ldp q0, q1, [x0]
     ldp q2, q3, [x0, #32]
-    add x0, x0, #64
+    ldp q17, q18, [x0, #64]
+    ldp q19, q20, [x0, #96]
+    add x0, x0, #128
     ldp q4, q5, [x1]
     ldp q6, q7, [x1, #32]
-    add x1, x1, #64
+    ldp q21, q22, [x1, #64]
+    ldp q23, q24, [x1, #96]
+    add x1, x1, #128
     eor v0.16b, v0.16b, v4.16b
     eor v1.16b, v1.16b, v5.16b
     eor v2.16b, v2.16b, v6.16b
     eor v3.16b, v3.16b, v7.16b
+    eor v17.16b, v17.16b, v21.16b
+    eor v18.16b, v18.16b, v22.16b
+    eor v19.16b, v19.16b, v23.16b
+    eor v20.16b, v20.16b, v24.16b
     orr v0.16b, v0.16b, v1.16b
     orr v2.16b, v2.16b, v3.16b
+    orr v17.16b, v17.16b, v18.16b
+    orr v19.16b, v19.16b, v20.16b
     orr v0.16b, v0.16b, v2.16b
+    orr v17.16b, v17.16b, v19.16b
+    orr v0.16b, v0.16b, v17.16b
+    orr v16.16b, v16.16b, v0.16b
+    b 10b
+11: add x9, x9, #128
+1:  subs x9, x9, #16
+    b.lo 2f
+    ldr q0, [x0], #16
+    ldr q1, [x1], #16
+    eor v0.16b, v0.16b, v1.16b
     orr v16.16b, v16.16b, v0.16b
     b 1b
-2:  adds x9, x9, #64
+2:  adds x9, x9, #16
     b.eq 4f
 3:  ldrb w2, [x0], #1
     ldrb w3, [x1], #1
@@ -1178,6 +1264,8 @@ pe_aes_cbc_apply:
     cmp w11, #0
     cset x0, eq
     b .Lpe_ret
+8:  mov x0, #1
+    b .Lpe_ret
 9:  mov x0, #0
     b .Lpe_ret
 
@@ -1187,30 +1275,57 @@ pe_aes_cbc_apply:
     ldr x10, [x19, #32]
     cmp x10, #0
     csel x10, x10, xzr, ge
-    subs x9, x9, x10            // bytes left
-    b.ls 9f
+    cmp x9, x10
+    b.le 9f
+    sub x9, x9, x10             // bytes left (> 0)
     dup v16.16b, w12
     and w12, w12, #0xff
     add x13, x11, x10
-1:  subs x9, x9, #64
-    b.lo 3f
+    // 128B unrolled NEON search (strictly bounds-safe)
+1:  subs x9, x9, #128
+    b.lo 2f
     ldp q0, q1, [x13]
     ldp q2, q3, [x13, #32]
-    add x13, x13, #64
+    ldp q4, q5, [x13, #64]
+    ldp q6, q7, [x13, #96]
     cmeq v0.16b, v0.16b, v16.16b
     cmeq v1.16b, v1.16b, v16.16b
     cmeq v2.16b, v2.16b, v16.16b
     cmeq v3.16b, v3.16b, v16.16b
-    orr v4.16b, v0.16b, v1.16b
-    orr v5.16b, v2.16b, v3.16b
+    cmeq v4.16b, v4.16b, v16.16b
+    cmeq v5.16b, v5.16b, v16.16b
+    cmeq v6.16b, v6.16b, v16.16b
+    cmeq v7.16b, v7.16b, v16.16b
+    orr v0.16b, v0.16b, v1.16b
+    orr v2.16b, v2.16b, v3.16b
     orr v4.16b, v4.16b, v5.16b
-    umaxv b4, v4.16b
-    umov w14, v4.b[0]
-    cbz w14, 1b
-    sub x13, x13, #64
-    add x9, x9, #64
-    b 4f
-3:  adds x9, x9, #64
+    orr v6.16b, v6.16b, v7.16b
+    orr v0.16b, v0.16b, v2.16b
+    orr v4.16b, v4.16b, v6.16b
+    orr v0.16b, v0.16b, v4.16b
+    umaxv b0, v0.16b
+    fmov w14, s0
+    cbnz w14, 2f
+    add x13, x13, #128
+    b 1b
+2:  add x9, x9, #128
+    // 16B NEON loop + O(1) first-match index extraction
+21: subs x9, x9, #16
+    b.lo 3f
+    ldr q0, [x13]
+    cmeq v0.16b, v0.16b, v16.16b
+    shrn v0.8b, v0.8h, #4
+    fmov x14, d0
+    cbnz x14, 6f
+    add x13, x13, #16
+    b 21b
+6:  rbit x14, x14
+    clz x14, x14
+    lsr x14, x14, #2
+    add x13, x13, x14
+    sub x0, x13, x11
+    b .Lpe_ret
+3:  adds x9, x9, #16
     b.eq 9f
 4:  ldrb w14, [x13], #1
     cmp w14, w12

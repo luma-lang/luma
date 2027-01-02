@@ -25,13 +25,34 @@ def build(args, directory, source):
     return programs
 
 
-def timed_run(directory, cmd, expected):
+TIMEOUT_S = 60
+
+
+def pin_cpu(parser, cpu):
+    if not hasattr(os, "sched_getaffinity") or not hasattr(os, "sched_setaffinity"):
+        parser.error("CPU pinning requires Linux (sched_getaffinity/sched_setaffinity)")
+    allowed = os.sched_getaffinity(0)
+    if cpu not in allowed:
+        parser.error(f"CPU {cpu} is unavailable")
+    os.sched_setaffinity(0, {cpu})
+
+
+def timed_run(directory, cmd, expected, timeout=TIMEOUT_S):
     with subprocess.Popen(cmd, cwd=directory, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
-        timer = threading.Timer(60, child.kill)
+        expired = threading.Event()
+
+        def stop():
+            if child.poll() is None:
+                expired.set()
+                child.kill()
+
+        timer = threading.Timer(timeout, stop)
         timer.start()
         try:
-            if child.stdout.readline().strip() != b"ready":
-                raise RuntimeError(f"{cmd}: setup failed")
+            ready = child.stdout.readline()
+            if ready.strip() != b"ready":
+                status = f" (exit {child.wait()})" if not ready else ""
+                raise RuntimeError(f"{cmd}: setup failed{status}")
             start = time.perf_counter_ns()
             child.stdin.write(b"go\n")
             child.stdin.flush()
@@ -42,5 +63,8 @@ def timed_run(directory, cmd, expected):
             return elapsed
         finally:
             timer.cancel()
+            timer.join()
             if child.poll() is None:
                 child.kill()
+            if expired.is_set():
+                raise TimeoutError(f"{cmd}: benchmark timeout after {timeout} seconds") from None
