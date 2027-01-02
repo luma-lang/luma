@@ -193,6 +193,11 @@ if python3 "$ROOT/tests/regressions/boot_sector.py" "$LUMA"; then
 else
     fail "Boot sector output"
 fi
+if python3 "$ROOT/tests/regressions/prod_ext_fp_regs.py" "$LUMA"; then
+    ok "Production runtime operations keep caller floating-point registers"
+else
+    fail "Production runtime operation clobbered a floating-point register"
+fi
 if python3 "$ROOT/tests/regressions/no_crash.py" "$LUMA"; then
     ok "The compiler never crashes on any target"
 else
