@@ -1839,9 +1839,9 @@ cg_emit_str_scope_op:
 4:  call cg_emit_lea_rbp
     test ebx, ebx
     jnz 1f
-    mov edi, 0xF631; call emit_u16
+    mov edi, 0xBE; call emit_u8; mov edi, 2; call emit_u32 # esi=2: internal mark (skip user len check)
     jmp 2f
-1:  mov edi, 0xBE; call emit_u8; mov edi, 1; call emit_u32
+1:  mov edi, 0xBE; call emit_u8; mov edi, 3; call emit_u32 # esi=3: internal rewind (skip user len check)
 2:  mov edi, HELPER_STR_SCOPE
     mov esi, HBIT2_STR_SCOPE
     call emit_call_helper2

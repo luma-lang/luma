@@ -8967,7 +8967,7 @@ function safeLambdaBody(ir: i64[], fid: i64, allowCall: bool): bool {
 // Reject calls (which can set another mark) and all forms of pointer
 // publication. Stores to older slots must target a known scalar variable.
 function armTextBody(ir: i64[], start: i64, first: i64, cond: i64) {
-    if (ir[ST_TARGET()] != TGT_LINUX_A64() || ir[ST_LOOP_DEP()] != 1) { return; }
+    if ((ir[ST_TARGET()] != TGT_LINUX_A64() && ir[ST_TARGET()] != TGT_MACOS_A64()) || ir[ST_LOOP_DEP()] != 1) { return; }
     const end = ir[ST_IR_CNT()];
     if (end + 3 >= IR_MAX(ir) || ir[ST_LBL_CNT()] >= LBL_MAX(ir)) { return; }
     let alloc = false;

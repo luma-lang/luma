@@ -706,6 +706,60 @@ own_check_task_replacement:
 2:  ret
 3:  mov edi, eax
     jmp own_check_mut_async
+# own_check_reassign_task(edi=lhs_vid, esi=assign_tok, rdx=rhs_node_idx):
+# Report E0205 if reassigning a Future<T> variable that still holds active async borrows.
+own_check_reassign_task:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    cmp rdi, qword ptr [rip + own_nvars]
+    jae .Lcrt_done
+    # Skip self-assignment `t = t`
+    cmp rdx, -1
+    je .Lcrt_scan
+    cmp rdx, qword ptr [rip + g_node_count]
+    jae .Lcrt_scan
+    mov rax, rdx
+    shl rax, NODE_SHIFT
+    add rax, qword ptr [rip + g_nodes]
+    cmp dword ptr [rax + NODE_OFF_KIND], NODE_IDENT
+    jne .Lcrt_scan
+    cmp dword ptr [rax + NODE_OFF_SYM], edi
+    je .Lcrt_done
+.Lcrt_scan:
+    lea r12d, [edi + 1]
+    mov r13d, esi
+    mov r14, qword ptr [rip + own_nvars]
+    xor ebx, ebx
+.Lcrt_loop:
+    cmp rbx, r14
+    jae .Lcrt_done
+    lea rax, [rip + own_async_task]
+    movzx ecx, word ptr [rax + rbx * 2]
+    cmp ecx, r12d
+    jne .Lcrt_next
+    mov edi, r13d
+    lea rdx, [rip + own_def_tok]
+    mov esi, dword ptr [rdx + rbx * 4]
+    call own_report_borrow
+    lea rax, [rip + own_async_task]
+    mov word ptr [rax + rbx * 2], 0xFFFF
+    cmp qword ptr [rip + own_silent], 0
+    jne .Lcrt_next
+    mov word ptr [rax + rbx * 2], 0xFFFE
+.Lcrt_next:
+    inc rbx
+    jmp .Lcrt_loop
+.Lcrt_done:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    leave
+    ret
 
 # own_transfer_task(edi=src_vid, esi=dst_vid): move task handle ownership src -> dst
 own_transfer_task:
@@ -2396,6 +2450,11 @@ own_walk_stmt:
     mov edi, r13d
     mov esi, dword ptr [r12 + NODE_OFF_TOK]
     call own_check_mut_async
+    # Rule 5b: reassigning a Future<T> that still holds active async borrows -> E0205
+    mov edi, r13d
+    mov esi, dword ptr [r12 + NODE_OFF_TOK]
+    mov rdx, qword ptr [r12 + NODE_OFF_A]
+    call own_check_reassign_task
 
     # Allow direct RHS unfused async call to bind to lhs task var_id
     mov qword ptr [rip + own_bind_task], -1
@@ -2966,7 +3025,7 @@ own_walk_switch_match:
     push r15
     sub rsp, 64
     # [rsp+0]=old_sp, [rsp+8]=old_brk_ptr, [rsp+16]=old_brk_hit,
-    # [rsp+24]=S_in, [rsp+32]=S_join, [rsp+40]=join_hit, [rsp+48]=is_match
+    # [rsp+24]=S_in, [rsp+32]=S_join, [rsp+40]=join_hit, [rsp+48]=is_match, [rsp+56]=join_hit_ptr
 
     mov r12, rdi
     mov qword ptr [rsp + 48], rsi
@@ -2984,6 +3043,8 @@ own_walk_switch_match:
     mov rdi, rax; call own_snap_save
     call own_snap_alloc; mov qword ptr [rsp + 32], rax  # S_join
     mov qword ptr [rsp + 40], 0                         # join_hit
+    lea rax, [rsp + 40]
+    mov qword ptr [rsp + 56], rax                       # default hit flag ptr for match
 
     # Every exit into S_join must use the same initialized flag. A match
     # has its own flag because break still targets the enclosing construct.
@@ -2993,6 +3054,8 @@ own_walk_switch_match:
     mov rax, qword ptr [rsp + 32]
     mov qword ptr [rip + own_break_ptr], rax
     mov qword ptr [rip + own_break_hit], 0
+    lea rax, [rip + own_break_hit]
+    mov qword ptr [rsp + 56], rax
 
     lea rdx, [rip + own_break_hit]
 1:  mov qword ptr [rsp + 56], rdx
@@ -3077,8 +3140,8 @@ own_walk_switch_match:
     mov qword ptr [rsp + 40], rax
     mov rax, qword ptr [rsp + 8];  mov qword ptr [rip + own_break_ptr], rax
     mov rax, qword ptr [rsp + 16]; mov qword ptr [rip + own_break_hit], rax
-9:  cmp qword ptr [rsp + 40], 0
-    je .Lwsm_all_div
+9:  test rcx, rcx
+    jz .Lwsm_all_div
     mov rdi, qword ptr [rsp + 32]
     call own_snap_restore
     mov qword ptr [rip + own_diverged], 0
