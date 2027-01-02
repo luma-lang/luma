@@ -183,6 +183,11 @@ if python3 "$ROOT/tests/regressions/saved_registers.py" "$LUMA"; then
 else
     fail "Register values lost across a call"
 fi
+if python3 "$ROOT/tests/regressions/prod_ext_fp_regs.py" "$LUMA"; then
+    ok "Production runtime operations keep caller floating-point registers"
+else
+    fail "Production runtime operation clobbered a floating-point register"
+fi
 if python3 "$ROOT/tests/regressions/boot_sector.py" "$LUMA"; then
     ok "A boot sector prints every line"
 else
@@ -276,6 +281,11 @@ if python3 "$ROOT/tests/regressions/limits.py" "$LUMA"; then
     ok "Very large and very deep programs run or give a named error"
 else
     fail "Very large and very deep programs"
+fi
+if python3 "$ROOT/tests/regressions/kernel_hosted_builtins.py" "$LUMA"; then
+    ok "linux-kernel rejects hosted prod_ext builtins with E0501 and emits zero syscalls"
+else
+    fail "linux-kernel hosted builtins / syscall check failed"
 fi
 if python3 "$ROOT/tests/fuzz/hostile.py" "$LUMA" --count 2000; then
     ok "Damaged source files never crash or hang the compiler"
@@ -1829,6 +1839,13 @@ if command -v qemu-aarch64 >/dev/null 2>&1; then
             ok "ARM64 inclusive vector sum at i64.MAX ($mode)"
         else
             fail "ARM64 inclusive vector sum at i64.MAX ($mode)"
+        fi
+        recv_path="$ROOT/tests/run/net_concurrent_recv"
+        if "$LUMA" build --target linux-arm64 "${flags[@]}" "$recv_path.lm" -o "$TMP/a64_net_recv" >/dev/null &&
+           qemu-aarch64 "$TMP/a64_net_recv" | cmp - "$recv_path.out"; then
+            ok "ARM64 concurrent net.recv / net.udpRecv across 8 threads ($mode)"
+        else
+            fail "ARM64 concurrent net.recv / net.udpRecv across 8 threads ($mode)"
         fi
     done
 
@@ -3654,6 +3671,12 @@ if python3 -B "$ROOT/tests/cli/arm64_strings.py" "$LUMA"; then
     ok "ARM64 string hash overflow, wrapping and index checks"
 else
     fail "ARM64 string optimizations"
+fi
+
+if python3 -B "$ROOT/tests/cli/arm64_range_bce.py" "$LUMA"; then
+    ok "ARM64 range loop bounds-check elimination for const vs let counters"
+else
+    fail "ARM64 range loop bounds-check elimination"
 fi
 
 if python3 -B "$ROOT/tests/cli/file_results.py" "$LUMA"; then
