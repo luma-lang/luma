@@ -2,12 +2,18 @@
 """End-to-end regression suite for Phase 2 (match/trait/async), Phase 3 (crypto/gzip/DNS/IPv6),
 and Phase 4 (9-version builtin SSL/TLS/DTLS + OpenSSL interop)."""
 
+import base64
 import gzip
 import os
+import re
+import select
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zlib
 
@@ -298,6 +304,563 @@ function main(): i64 {{
         print("[PASS] Phase 4: OpenSSL CLI interop (TLS 1.3, TLS 1.2, DTLS 1.2)")
 
 
+def _scan_proc_mem(pid: int, needles: list[bytes]) -> list[int] | None:
+    maps_path = f"/proc/{pid}/maps"
+    mem_path = f"/proc/{pid}/mem"
+    if not (os.path.exists(maps_path) and os.path.exists(mem_path)):
+        return None
+    counts = [0] * len(needles)
+    try:
+        with open(maps_path, "r") as m, open(mem_path, "rb", buffering=0) as f:
+            for line in m:
+                mm = re.match(r"^([0-9a-f]+)-([0-9a-f]+)\s+(\S+)\s+\S+\s+\S+\s+\S+\s*(.*)$", line)
+                if not mm:
+                    continue
+                start, end = int(mm.group(1), 16), int(mm.group(2), 16)
+                perms, label = mm.group(3), mm.group(4).strip()
+                if not perms.startswith("r") or "vvar" in label or "vsyscall" in label:
+                    continue
+                try:
+                    f.seek(start)
+                    data = f.read(end - start)
+                except OSError:
+                    continue
+                for idx, needle in enumerate(needles):
+                    pos = 0
+                    while True:
+                        pos = data.find(needle, pos)
+                        if pos < 0:
+                            break
+                        counts[idx] += 1
+                        pos += len(needle)
+    except PermissionError:
+        return None
+    return counts
+
+
+def _extract_tls13_keys(pid: int, is_srv: int = 1, cipher: int = 0x1301) -> tuple[bytes, bytes] | None:
+    maps_path = f"/proc/{pid}/maps"
+    mem_path = f"/proc/{pid}/mem"
+    if not (os.path.exists(maps_path) and os.path.exists(mem_path)):
+        return None
+    klen = 32 if cipher == 0x1303 else 16
+    magic = struct.pack("<Q", 0x544C)
+    try:
+        with open(maps_path, "r") as m, open(mem_path, "rb", buffering=0) as f:
+            for line in m:
+                mm = re.match(r"^([0-9a-f]+)-([0-9a-f]+)\s+(\S+)\s+\S+\s+\S+\s+\S+\s*(.*)$", line)
+                if not mm:
+                    continue
+                start, end = int(mm.group(1), 16), int(mm.group(2), 16)
+                perms, label = mm.group(3), mm.group(4).strip()
+                if not perms.startswith("r") or "vvar" in label or "vsyscall" in label:
+                    continue
+                try:
+                    f.seek(start)
+                    data = f.read(end - start)
+                except OSError:
+                    continue
+                idx = data.find(magic)
+                while idx >= 0 and idx + 288 <= len(data):
+                    f_srv, f_dtls, _, _, f_neg, f_ciph = struct.unpack_from("<QQQQQQ", data, idx + 16)
+                    if f_srv == is_srv and f_dtls == 0 and f_neg == 0x0304 and f_ciph == cipher:
+                        return (data[idx + 224:idx + 224 + klen], data[idx + 256:idx + 256 + klen])
+                    idx = data.find(magic, idx + 8)
+    except PermissionError:
+        return None
+    return None
+
+
+def test_phase4_tls_key_scrubbing(td: str):
+    """GHSA-jp68-q9vg-87c7: listener keeps 1 copy of private seed regardless of accepted
+    connections (including failed handshakes); closing listener while a connection is open
+    wipes the seed without breaking the connection; closing connections wipes traffic keys;
+    wrapFd server mode and ChaCha20-Poly1305 TLS 1.3 also scrub all key material."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    seed = bytes((0xA5 ^ ((i * 37 + 11) & 0xFF)) for i in range(32))
+    pkcs8_der = bytes.fromhex("302e020100300506032b657004220420") + seed
+    key_pem = (
+        "-----BEGIN PRIVATE KEY-----\n"
+        + base64.b64encode(pkcs8_der).decode("ascii")
+        + "\n-----END PRIVATE KEY-----\n"
+    )
+    key_path = os.path.join(td, "ed25519.key")
+    open(key_path, "w").write(key_pem)
+
+    close_conn_flag = os.path.join(td, "close_conn.flag")
+    close_srv_flag = os.path.join(td, "close_srv.flag")
+    exit_flag = os.path.join(td, "exit.flag")
+
+    srv_lm = os.path.join(td, "keyscrub_srv.lm")
+    cli_lm = os.path.join(td, "keyscrub_cli.lm")
+    srv_bin = os.path.join(td, "keyscrub_srv")
+    cli_bin = os.path.join(td, "keyscrub_cli")
+    open(srv_lm, "w").write(f"""
+import * as tls from "tls";
+import * as os from "os";
+import * as fs from "fs";
+
+function main(): i64 {{
+    let key = "";
+    switch (fs.readFile("{key_path}")) {{
+        case ok(t): {{ key = t; }}
+        case err(_): {{ return 1; }}
+    }}
+    const srv = tls.listen("127.0.0.1", {port}, "", key);
+    if (srv < 0) {{ return 2; }}
+    println("READY");
+    // Accept one failed handshake first (must not leak seed or session state)
+    const bad = tls.accept(srv);
+    if (bad >= 0) {{ tls.close(bad); tls.close(srv); return 9; }}
+    println("BAD_DONE");
+    for (let i = 0; i < 4; i += 1) {{
+        const c = tls.accept(srv);
+        if (c < 0) {{ tls.close(srv); return 3; }}
+        const msg = tls.recv(c, 64);
+        tls.send(c, "OK");
+        tls.close(c);
+    }}
+    const c5 = tls.accept(srv);
+    if (c5 < 0) {{ tls.close(srv); return 4; }}
+    const msg5 = tls.recv(c5, 64);
+    tls.send(c5, "PONG");
+    println("CONN_OPEN");
+    // Close listener BEFORE closing c5: seed must vanish while c5 remains usable!
+    while (!fs.exists("{close_srv_flag}")) {{ os.sleepMs(20); }}
+    tls.close(srv);
+    println("SRV_CLOSED");
+    const msg6 = tls.recv(c5, 2048);
+    if (msg6.len() < 512) {{ tls.close(c5); return 5; }}
+    tls.send(c5, msg6);
+    println("AFTER_SRV_CLOSE_OK");
+    while (!fs.exists("{close_conn_flag}")) {{ os.sleepMs(20); }}
+    tls.close(c5);
+    println("ALL_CLOSED");
+    while (!fs.exists("{exit_flag}")) {{ os.sleepMs(20); }}
+    return 0;
+}}
+""")
+    open(cli_lm, "w").write(f"""
+import * as tls from "tls";
+import * as os from "os";
+import * as fs from "fs";
+
+function main(): i64 {{
+    for (let i = 0; i < 4; i += 1) {{
+        const c = tls.connect("127.0.0.1", {port});
+        if (c < 0) {{ return 1; }}
+        tls.send(c, "PING");
+        const r = tls.recv(c, 64);
+        tls.close(c);
+    }}
+    const c5 = tls.connect("127.0.0.1", {port});
+    if (c5 < 0) {{ return 2; }}
+    tls.send(c5, "PING5");
+    const r5 = tls.recv(c5, 64);
+    while (!fs.exists("{close_srv_flag}")) {{ os.sleepMs(20); }}
+    let big = "";
+    for (let i = 0; i < 64; i += 1) {{ big = big + "0123456789ABCDEF"; }}
+    tls.send(c5, big);
+    const r6 = tls.recv(c5, 2048);
+    if (r6 != big) {{ tls.close(c5); return 3; }}
+    while (!fs.exists("{close_conn_flag}")) {{ os.sleepMs(20); }}
+    tls.close(c5);
+    return 0;
+}}
+""")
+    subprocess.check_call([LUMA, "build", srv_lm, "-o", srv_bin], stdout=subprocess.DEVNULL)
+    subprocess.check_call([LUMA, "build", cli_lm, "-o", cli_bin], stdout=subprocess.DEVNULL)
+
+    ps = subprocess.Popen([srv_bin], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    pc = None
+    scanned = False
+    try:
+        assert ps.stdout.readline().strip() == "READY", "server failed to listen"
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as bad:
+            bad.sendall(b"\x16\x03\x01\x00\x05\x01\x00\x00\x01\xff")
+            bad.recv(64)
+        assert ps.stdout.readline().strip() == "BAD_DONE", "server did not reject bad handshake"
+        c_bad = _scan_proc_mem(ps.pid, [seed])
+        if c_bad is not None:
+            assert c_bad == [1], f"after failed handshake expected [1] seed, got {c_bad}"
+
+        pc = subprocess.Popen([cli_bin], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        assert ps.stdout.readline().strip() == "CONN_OPEN", "server failed to accept 5th conn"
+
+        keys = _extract_tls13_keys(ps.pid)
+        if keys is not None:
+            wkey, rkey = keys
+            c_open = _scan_proc_mem(ps.pid, [seed, wkey, rkey])
+            assert c_open == [1, 1, 1], f"while conn+listener open expected [1,1,1], got {c_open}"
+            scanned = True
+
+        open(close_srv_flag, "w").close()
+        assert ps.stdout.readline().strip() == "SRV_CLOSED", "server failed to close listener"
+        if scanned:
+            c_srv_closed = _scan_proc_mem(ps.pid, [seed, wkey, rkey])
+            assert c_srv_closed == [0, 1, 1], f"after closing listener expected [0,1,1], got {c_srv_closed}"
+        assert ps.stdout.readline().strip() == "AFTER_SRV_CLOSE_OK", "open conn broke after listener close"
+
+        open(close_conn_flag, "w").close()
+        assert ps.stdout.readline().strip() == "ALL_CLOSED", "server failed to close 5th conn"
+        if scanned:
+            c_closed = _scan_proc_mem(ps.pid, [seed, wkey, rkey])
+            assert c_closed == [0, 0, 0], f"after closing all expected [0,0,0], got {c_closed}"
+
+        open(exit_flag, "w").close()
+        co, ce = pc.communicate(timeout=5)
+        so, se = ps.communicate(timeout=5)
+        assert ps.returncode == 0 and pc.returncode == 0, (ps.returncode, pc.returncode, se, ce)
+    finally:
+        for p in (pc, ps):
+            if p is not None and p.poll() is None:
+                p.kill()
+                p.wait()
+
+    # Also verify tls.wrapFd server mode (seed wiped immediately after handshake; keys wiped on close)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        wport = s.getsockname()[1]
+    w_close = os.path.join(td, "wrap_close.flag")
+    w_exit = os.path.join(td, "wrap_exit.flag")
+    wsrv_lm = os.path.join(td, "wrap_srv.lm")
+    wcli_lm = os.path.join(td, "wrap_cli.lm")
+    wsrv_bin = os.path.join(td, "wrap_srv")
+    wcli_bin = os.path.join(td, "wrap_cli")
+    open(wsrv_lm, "w").write(f"""
+import * as tls from "tls";
+import * as net from "net";
+import * as os from "os";
+import * as fs from "fs";
+
+function main(): i64 {{
+    let key = "";
+    switch (fs.readFile("{key_path}")) {{
+        case ok(t): {{ key = t; }}
+        case err(_): {{ return 1; }}
+    }}
+    const lfd = net.tcpListen("127.0.0.1", {wport});
+    if (lfd < 0) {{ return 2; }}
+    println("READY");
+    const cfd = net.tcpAccept(lfd);
+    net.close(lfd);
+    if (cfd < 0) {{ return 3; }}
+    const c = tls.wrapFd(cfd, 1, "", key, 0x0303, 0x0304);
+    if (c < 0) {{ net.close(cfd); return 4; }}
+    const m = tls.recv(c, 64);
+    tls.send(c, "WRAP_" + m);
+    println("WRAPPED_OPEN");
+    while (!fs.exists("{w_close}")) {{ os.sleepMs(20); }}
+    tls.close(c);
+    println("WRAPPED_CLOSED");
+    while (!fs.exists("{w_exit}")) {{ os.sleepMs(20); }}
+    return 0;
+}}
+""")
+    open(wcli_lm, "w").write(f"""
+import * as tls from "tls";
+import * as os from "os";
+import * as fs from "fs";
+
+function main(): i64 {{
+    const c = tls.connect("127.0.0.1", {wport});
+    if (c < 0) {{ return 1; }}
+    tls.send(c, "HI");
+    const r = tls.recv(c, 64);
+    if (r != "WRAP_HI") {{ tls.close(c); return 2; }}
+    while (!fs.exists("{w_close}")) {{ os.sleepMs(20); }}
+    tls.close(c);
+    return 0;
+}}
+""")
+    subprocess.check_call([LUMA, "build", wsrv_lm, "-o", wsrv_bin], stdout=subprocess.DEVNULL)
+    subprocess.check_call([LUMA, "build", wcli_lm, "-o", wcli_bin], stdout=subprocess.DEVNULL)
+    ps = subprocess.Popen([wsrv_bin], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    pc = None
+    try:
+        assert ps.stdout.readline().strip() == "READY", "wrapFd server failed to listen"
+        pc = subprocess.Popen([wcli_bin], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        assert ps.stdout.readline().strip() == "WRAPPED_OPEN", "wrapFd server failed handshake"
+        wkeys = _extract_tls13_keys(ps.pid)
+        if wkeys is not None:
+            wwk, wrk = wkeys
+            assert _scan_proc_mem(ps.pid, [seed, wwk, wrk]) == [0, 1, 1]
+        open(w_close, "w").close()
+        assert ps.stdout.readline().strip() == "WRAPPED_CLOSED"
+        if wkeys is not None:
+            assert _scan_proc_mem(ps.pid, [seed, wwk, wrk]) == [0, 0, 0]
+        open(w_exit, "w").close()
+        pc.communicate(timeout=5)
+        ps.communicate(timeout=5)
+        assert ps.returncode == 0 and pc.returncode == 0
+    finally:
+        for p in (pc, ps):
+            if p is not None and p.poll() is None:
+                p.kill()
+                p.wait()
+
+    # Also verify ChaCha20-Poly1305 TLS 1.3 (0x1303) key scrubbing when OpenSSL is present
+    if shutil.which("openssl"):
+        cc_cert = os.path.join(td, "cc_cert.pem")
+        cc_key = os.path.join(td, "cc_key.pem")
+        subprocess.check_call([
+            "openssl", "req", "-x509", "-newkey", "ed25519", "-nodes",
+            "-keyout", cc_key, "-out", cc_cert, "-days", "1", "-subj", "/CN=localhost"
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            cport = s.getsockname()[1]
+        cc_close = os.path.join(td, "cc_close.flag")
+        cc_exit = os.path.join(td, "cc_exit.flag")
+        cc_lm = os.path.join(td, "cc_cli.lm")
+        cc_bin = os.path.join(td, "cc_cli")
+        open(cc_lm, "w").write(f"""
+import * as tls from "tls";
+import * as os from "os";
+import * as fs from "fs";
+
+function main(): i64 {{
+    const c = tls.connectVersion("127.0.0.1", {cport}, 0x0304, 0x0304);
+    if (c < 0) {{ return 1; }}
+    tls.send(c, "CHACHA_PING\\n");
+    const r = tls.recv(c, 128);
+    if (r.len() == 0) {{ tls.close(c); return 2; }}
+    println("CHACHA_OPEN");
+    while (!fs.exists("{cc_close}")) {{ os.sleepMs(20); }}
+    tls.close(c);
+    println("CHACHA_CLOSED");
+    while (!fs.exists("{cc_exit}")) {{ os.sleepMs(20); }}
+    return 0;
+}}
+""")
+        subprocess.check_call([LUMA, "build", cc_lm, "-o", cc_bin], stdout=subprocess.DEVNULL)
+        osrv = subprocess.Popen([
+            "openssl", "s_server", "-accept", f"127.0.0.1:{cport}",
+            "-cert", cc_cert, "-key", cc_key, "-tls1_3",
+            "-ciphersuites", "TLS_CHACHA20_POLY1305_SHA256", "-quiet"
+        ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        time.sleep(0.35)
+        pc = None
+        try:
+            pc = subprocess.Popen([cc_bin], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            osrv.stdin.write(b"CHACHA_PONG\n")
+            osrv.stdin.flush()
+            assert pc.stdout.readline().strip() == "CHACHA_OPEN"
+            ckeys = _extract_tls13_keys(pc.pid, is_srv=0, cipher=0x1303)
+            open(cc_close, "w").close()
+            assert pc.stdout.readline().strip() == "CHACHA_CLOSED"
+            if ckeys is not None:
+                cwk, crk = ckeys
+                assert _scan_proc_mem(pc.pid, [cwk, crk]) == [0, 0], "ChaCha20 key leaked after close"
+            open(cc_exit, "w").close()
+            pc.communicate(timeout=5)
+            assert pc.returncode == 0
+        finally:
+            if pc is not None and pc.poll() is None:
+                pc.kill()
+                pc.wait()
+            osrv.kill()
+            osrv.wait()
+
+    mode = "with /proc/mem verification" if scanned else "functional (non-/proc host)"
+    print(f"[PASS] Phase 4: TLS private seed & session traffic key scrubbing ({mode})")
+
+
+def test_phase4_dtls_replay_window(td: str):
+    srv_lm = os.path.join(td, "dtls_replay_srv.lm")
+    cli_lm = os.path.join(td, "dtls_replay_cli.lm")
+    srv_bin = os.path.join(td, "dtls_replay_srv")
+    cli_bin = os.path.join(td, "dtls_replay_cli")
+    open(srv_lm, "w").write("""
+import * as tls from "tls";
+import * as os from "os";
+
+function parsePort(s: str): i64 {
+    let v: i64 = 0;
+    for (let i = 0; i < s.len(); i += 1) {
+        v = v * 10 + ((s[i] as i64) - 48);
+    }
+    return v;
+}
+
+function main(): i64 {
+    const ver = os.argStr(1);
+    const port = parsePort(os.argStr(2));
+    const mode = os.argStr(3);
+    let v: i64 = 0xFEFD;
+    if (ver == "d1.0") { v = 0xFEFF; }
+    else if (ver == "d1.3") { v = 0xFEFC; }
+    const l = tls.dtlsListen("127.0.0.1", port, "", "", v, v);
+    if (l < 0) { println("ERR"); return 1; }
+    println("ready");
+    const c = tls.dtlsAccept(l);
+    if (c < 0) { println("ERR"); tls.close(l); return 1; }
+    if (mode == "forged") {
+        let buf: u8[64] = [0; 64];
+        for (let i = 0; i < 16; i += 1) {
+            const n = tls.recvBytes(c, buf);
+            if (n < 0) { println("got:ERR"); }
+            else if (n == 0) { println("got:"); tls.close(c); tls.close(l); return 0; }
+            else { println("got:OK:" + n.toString()); }
+        }
+    } else {
+        for (let i = 0; i < 80; i += 1) {
+            const m = tls.recv(c, 128);
+            println("got:" + m);
+            if (m.len() == 0) { tls.close(c); tls.close(l); return 0; }
+        }
+    }
+    tls.close(c);
+    tls.close(l);
+    return 0;
+}
+""")
+    open(cli_lm, "w").write("""
+import * as tls from "tls";
+import * as os from "os";
+import * as time from "time";
+
+function parsePort(s: str): i64 {
+    let v: i64 = 0;
+    for (let i = 0; i < s.len(); i += 1) {
+        v = v * 10 + ((s[i] as i64) - 48);
+    }
+    return v;
+}
+
+function main(): i64 {
+    const ver = os.argStr(1);
+    const mode = os.argStr(2);
+    const port = parsePort(os.argStr(3));
+    let v: i64 = 0xFEFD;
+    if (ver == "d1.0") { v = 0xFEFF; }
+    else if (ver == "d1.3") { v = 0xFEFC; }
+    const c = tls.dtlsConnect("127.0.0.1", port, v, v);
+    if (c < 0) { println("ERR"); return 1; }
+    time.sleepUs(20000);
+    if (mode == "dup" || mode == "forged") {
+        tls.send(c, "pay 10");
+        time.sleepUs(10000);
+        tls.send(c, "pay 20");
+    } else {
+        for (let i = 0; i < 66; i += 1) {
+            tls.send(c, "m" + i.toString());
+            time.sleepUs(1000);
+        }
+    }
+    time.sleepUs(50000);
+    tls.close(c);
+    return 0;
+}
+""")
+    subprocess.check_call([LUMA, "build", srv_lm, "-o", srv_bin], stdout=subprocess.DEVNULL)
+    subprocess.check_call([LUMA, "build", cli_lm, "-o", cli_bin], stdout=subprocess.DEVNULL)
+
+    def run_relay_case(ver: str, mode: str) -> list[str]:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.bind(("127.0.0.1", 0))
+        srv_port = probe.getsockname()[1]
+        probe.close()
+
+        stop = threading.Event()
+        front = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        front.bind(("127.0.0.1", 0))
+        relay_port = front.getsockname()[1]
+        back = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        back.bind(("127.0.0.1", 0))
+
+        def relay():
+            client = None
+            held = []
+            seen_app = []
+            flushed = False
+            try:
+                while not stop.is_set():
+                    ready_socks, _, _ = select.select([front, back], [], [], 0.02)
+                    for s in ready_socks:
+                        data, addr = s.recvfrom(65535)
+                        if s is front:
+                            client = addr
+                            epoch = int.from_bytes(data[3:5], "big") if len(data) >= 13 else 0
+                            is_app = (len(data) >= 13 and data[0] == 23 and (ver != "d1.3" or epoch == 3))
+                            if mode == "dup":
+                                back.sendto(data, ("127.0.0.1", srv_port))
+                                if is_app:
+                                    seen_app.append(data)
+                                    # Replay both current and earlier app datagrams after window advances.
+                                    for prev in seen_app:
+                                        back.sendto(prev, ("127.0.0.1", srv_port))
+                            elif mode == "forged":
+                                if is_app and not flushed:
+                                    held.append(data)
+                                    if len(held) == 2:
+                                        flushed = True
+                                        # Deliver first valid packet, then forged high-seq bad-MAC packets
+                                        # (must not poison replay window), then valid second packet + dup.
+                                        forged_hi = bytearray(held[1])
+                                        forged_hi[5:11] = (10000).to_bytes(6, "big")
+                                        forged_max = bytearray(held[1])
+                                        forged_max[5:11] = (0xFFFFFFFFFFFF).to_bytes(6, "big")
+                                        bad_epoch = bytearray(held[0])
+                                        bad_epoch[3:5] = (64).to_bytes(2, "big")
+                                        for pkt in (held[0], bytes(bad_epoch), bytes(forged_hi), bytes(forged_max), held[1], held[1]):
+                                            back.sendto(pkt, ("127.0.0.1", srv_port))
+                                            time.sleep(0.002)
+                                else:
+                                    back.sendto(data, ("127.0.0.1", srv_port))
+                            else:
+                                if is_app and not flushed:
+                                    held.append(data)
+                                    if len(held) == 66:
+                                        flushed = True
+                                        # m0, m1 populate window=0b11; m65 jumps by exact diff=64 (resets window,
+                                        # guarding against mod-64 shift wrap); m1 (diff=64) & m0 (diff=65) drop;
+                                        # multi-record [m65(dup), m64(fresh)] delivers m64; m63..m2 (diff=2..63)
+                                        # deliver; replayed m2 (diff=63) and m65 (diff=0) drop.
+                                        back.sendto(held[0], ("127.0.0.1", srv_port)); time.sleep(0.001)
+                                        back.sendto(held[1], ("127.0.0.1", srv_port)); time.sleep(0.001)
+                                        back.sendto(held[65], ("127.0.0.1", srv_port)); time.sleep(0.001)
+                                        back.sendto(held[1], ("127.0.0.1", srv_port)); time.sleep(0.001)
+                                        back.sendto(held[0], ("127.0.0.1", srv_port)); time.sleep(0.001)
+                                        back.sendto(held[65] + held[64], ("127.0.0.1", srv_port)); time.sleep(0.001)
+                                        for idx in list(range(63, 1, -1)) + [2, 65]:
+                                            back.sendto(held[idx], ("127.0.0.1", srv_port))
+                                            time.sleep(0.001)
+                                else:
+                                    back.sendto(data, ("127.0.0.1", srv_port))
+                        elif client:
+                            front.sendto(data, client)
+            finally:
+                front.close()
+                back.close()
+
+        th = threading.Thread(target=relay, daemon=True)
+        th.start()
+        ps = subprocess.Popen([srv_bin, ver, str(srv_port), mode], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        assert ps.stdout.readline().strip() == "ready", (ver, mode)
+        pc = subprocess.Popen([cli_bin, ver, mode, str(relay_port)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        co, ce = pc.communicate(timeout=20)
+        so, se = ps.communicate(timeout=20)
+        stop.set()
+        th.join(timeout=1)
+        assert ps.returncode == 0 and pc.returncode == 0, (ver, mode, so, se, co, ce)
+        return [line[4:] for line in so.splitlines() if line.startswith("got:")]
+
+    for ver in ("d1.0", "d1.2", "d1.3"):
+        got_dup = run_relay_case(ver, "dup")
+        assert got_dup == ["pay 10", "pay 20", ""], (ver, "dup", got_dup)
+        got_ooo = run_relay_case(ver, "ooo")
+        exp_ooo = ["m0", "m1", "m65"] + [f"m{i}" for i in range(64, 1, -1)] + [""]
+        assert got_ooo == exp_ooo, (ver, "ooo", got_ooo)
+        got_forged = run_relay_case(ver, "forged")
+        assert got_forged == ["OK:6", "OK:6", ""], (ver, "forged", got_forged)
+    print("[PASS] Phase 4: DTLS 1.0/1.2/1.3 anti-replay & 64-record out-of-order window")
+
+
+
 def main():
     with tempfile.TemporaryDirectory() as td:
         test_core_language(td)
@@ -305,6 +868,8 @@ def main():
         test_chacha_blocks(td)
         test_crc32_lengths(td)
         test_phase4_tls_9versions(td)
+        test_phase4_dtls_replay_window(td)
+        test_phase4_tls_key_scrubbing(td)
 
 
 if __name__ == "__main__":

@@ -36,7 +36,10 @@ xtls_get_obj:
 xtls_free_obj:
     cmp rdi, 1; jl 1f
     cmp rdi, 255; ja 1f
+    mov rax, qword ptr [r14 + rdi*8]
     mov qword ptr [r14 + rdi*8], 0
+    test rax, rax; jz 1f
+    mov rdi, rax; xor esi, esi; mov edx, 36864; jmp xpe_memset
 1:  ret
 
 # ============================================================================
@@ -288,6 +291,8 @@ xtls_ssl3_mac:
     lea rdi, [rsp+52]; mov esi, 0x5c; mov edx, 40; call xpe_memset
     lea rdi, [rsp+92]; mov rsi, rsp; mov edx, 20; call xpe_memcpy
     lea rdi, [rsp+32]; mov esi, 80; mov rdx, qword ptr [rsp+168]; call xpe_sha1_raw
+    mov rdi, rbx; xor esi, esi; mov rdx, qword ptr [rsp+160]; add rdx, 80; call xpe_memset
+    mov rdi, rsp; xor esi, esi; mov edx, 112; call xpe_memset
     add rsp, 192; pop r12; pop rbx; pop rbp; ret
 
 # xtls_cbc_mac(rdi=mac_key20, rsi=seq64, rdx=rtype, rcx=ver16, r8=payload, r9=plen, [rsp+8]=out20)
@@ -531,6 +536,7 @@ xtls_send_record:
     mov rcx, qword ptr [rsp+96]; add rcx, 16; add rcx, qword ptr [rsp+80]
     mov dword ptr [rcx], eax
     mov rdi, qword ptr [rsp+96]; mov rsi, qword ptr [rsp+80]; add rsi, 20; lea rdx, [rsp+32]; call xpe_md5_raw
+    mov rdi, qword ptr [rsp+96]; xor esi, esi; mov rdx, qword ptr [rsp+80]; add rdx, 20; call xpe_memset
     mov rax, qword ptr [rsp+80]; add eax, 16; or eax, 0x8000
     xchg al, ah; mov word ptr [r12+0], ax; xchg al, ah
     lea rdi, [r12+2]; lea rsi, [rsp+32]; mov edx, 16; call xpe_memcpy
@@ -545,6 +551,42 @@ xtls_send_record:
 .Lxsr_err:
     mov rax, -1
 9:  add rsp, 192; pop r12; pop rbx; pop rbp; ret
+
+# xtls_dtls_replay_accept(rdi=conn, rsi=seq64) -> rax=1 (accept) | 0 (drop)
+# Per-epoch 64-bit sliding replay window at conn+32896 (64 epochs x 16B: [max_seq, window])
+xtls_dtls_replay_accept:
+    mov rcx, rsi
+    shr rcx, 48
+    cmp rcx, 64; jae .Lxdr_drop
+    shl rcx, 4
+    lea r8, [rdi + rcx + 32896]
+    shl rsi, 16
+    shr rsi, 16
+    mov r9, qword ptr [r8 + 0]
+    mov r10, qword ptr [r8 + 8]
+    test r10, r10; jz .Lxdr_first
+    cmp rsi, r9; ja .Lxdr_advance
+    mov rcx, r9; sub rcx, rsi
+    cmp rcx, 64; jae .Lxdr_drop
+    mov eax, 1; shl rax, cl
+    test r10, rax; jnz .Lxdr_drop
+    or r10, rax
+    mov qword ptr [r8 + 8], r10
+    mov eax, 1; ret
+.Lxdr_advance:
+    mov rcx, rsi; sub rcx, r9
+    cmp rcx, 64; jae .Lxdr_first
+    shl r10, cl
+    or r10, 1
+    mov qword ptr [r8 + 0], rsi
+    mov qword ptr [r8 + 8], r10
+    mov eax, 1; ret
+.Lxdr_first:
+    mov qword ptr [r8 + 0], rsi
+    mov qword ptr [r8 + 8], 1
+    mov eax, 1; ret
+.Lxdr_drop:
+    xor eax, eax; ret
 
 # ============================================================================
 # 5. Unified 9-Version Record Receiver:
@@ -591,14 +633,15 @@ xtls_recv_record:
     mov qword ptr [rsp+96], 0x17; jmp .Lxrr_have
 
 .Lxrr_read_dtls:
-    # Multi-record UDP datagram reader using conn+28792 (udp_len), +28800 (udp_pos), +28808 (udp_buf[4080B])
+    # Multi-record UDP datagram reader using conn+28792 (udp_len), +28800 (udp_pos), +28808 (udp_buf[3960B], fits within 32768B conn)
+    mov r9, qword ptr [rbx+144]; mov qword ptr [rsp+144], r9
     mov rax, qword ptr [rbx+28792]; mov rcx, qword ptr [rbx+28800]
     mov rdx, rax; sub rdx, rcx
     cmp rdx, 13; jae 1f
-    mov rdi, rbx; lea rsi, [rbx+28808]; mov edx, 4080; call xtls_io_udp_recv
+    mov rdi, rbx; lea rsi, [rbx+28808]; mov edx, 3960; call xtls_io_udp_recv
     cmp rax, -2; je .Lxrr_timeout
     test rax, rax; js .Lxrr_err
-    cmp rax, 13; jl .Lxrr_dtls_skip
+    cmp rax, 13; jl .Lxrr_dtls_drop
     mov qword ptr [rbx+28792], rax; mov qword ptr [rbx+28800], 0
     xor ecx, ecx
 1:  lea r12, [rbx+28808+rcx]
@@ -612,12 +655,16 @@ xtls_recv_record:
     # Bounds-check record against remaining datagram bytes
     lea r8, [rdx + 13]
     mov r9, rax; sub r9, rcx
-    cmp r8, r9; jbe 15f
-    mov qword ptr [rbx+28792], 0; mov qword ptr [rbx+28800], 0
-    jmp .Lxrr_dtls_skip
-15: lea r8, [rcx + rdx + 13]
-    cmp r8, rax; jb 2f
+    cmp r8, r9; ja .Lxrr_dtls_drop
+    lea r8, [rcx + rdx + 13]
+    cmp r8, rax
+    ja .Lxrr_dtls_drop
+    jb 2f
     mov qword ptr [rbx+28792], 0; mov qword ptr [rbx+28800], 0; jmp 3f
+.Lxrr_dtls_drop:
+    mov qword ptr [rbx+28792], 0; mov qword ptr [rbx+28800], 0
+    cmp qword ptr [rsp+144], 0; jne .Lxrr_dtls_skip
+    mov qword ptr [rbx+144], 0; jmp .Lxrr_dtls_skip
 2:  mov qword ptr [rbx+28800], r8
 3:  # Check DTLS record epoch against conn->read_epoch
     movzx eax, byte ptr [rsp+19]; shl eax, 8
@@ -652,8 +699,14 @@ xtls_recv_record:
     mov rax, qword ptr [rbx+48]
     cmp eax, 0x0304; je 1f; cmp eax, 0xFEFC; jne 2f
 1:  cmp qword ptr [rsp+96], 0x14; je .Lxrr_again
+    cmp qword ptr [rbx+24], 0; je .Lxrr_dec_tls13
+    mov rcx, qword ptr [rsp+19]; bswap rcx; mov qword ptr [rsp+120], rcx
+    shr rcx, 48; cmp rcx, qword ptr [rbx+88]; jne .Lxrr_again
     jmp .Lxrr_dec_tls13
-2:  cmp eax, 0x0303; je .Lxrr_dec_tls12
+2:  cmp qword ptr [rbx+24], 0; je 21f
+    mov rcx, qword ptr [rsp+19]; bswap rcx; mov qword ptr [rsp+120], rcx
+    shr rcx, 48; cmp rcx, qword ptr [rbx+88]; jne .Lxrr_again
+21: cmp eax, 0x0303; je .Lxrr_dec_tls12
     cmp eax, 0xFEFD; je .Lxrr_dec_tls12
     cmp eax, 0x0300; je .Lxrr_dec_ssl3
     cmp eax, 0x0002; je .Lxrr_dec_ssl2
@@ -662,10 +715,10 @@ xtls_recv_record:
 .Lxrr_dec_tls13:
     mov r11, qword ptr [rsp+104]; cmp r11, 17; jb .Lxrr_dec_fail
     sub r11, 16; cmp r11, qword ptr [rsp+88]; ja .Lxrr_err
-    mov rax, qword ptr [rbx+72]; inc qword ptr [rbx+72]
-    cmp qword ptr [rbx+24], 0; je 1f
-    mov rax, qword ptr [rsp+19]; bswap rax
-1:  mov r8, qword ptr [rbx+304]; mov qword ptr [rsp+0], r8
+    cmp qword ptr [rbx+24], 0; jne 1f
+    mov rax, qword ptr [rbx+72]; inc qword ptr [rbx+72]; jmp 11f
+1:  mov rax, qword ptr [rsp+120]
+11: mov r8, qword ptr [rbx+304]; mov qword ptr [rsp+0], r8
     mov r8d, dword ptr [rbx+312]; mov dword ptr [rsp+8], r8d
     bswap rax; xor qword ptr [rsp+4], rax
     lea rax, [r12 + r11]                            # tag16
@@ -689,15 +742,15 @@ xtls_recv_record:
     dec rax
     movzx edx, byte ptr [rcx+rax]
     test edx, edx; jz 4b
-    jmp 9f
+    jmp .Lxrr_dec_ok
 
 .Lxrr_dec_tls12:
     mov r11, qword ptr [rsp+104]; cmp r11, 24; jb .Lxrr_dec_fail
     sub r11, 24; cmp r11, qword ptr [rsp+88]; ja .Lxrr_err
-    mov rax, qword ptr [rbx+72]; inc qword ptr [rbx+72]
-    cmp qword ptr [rbx+24], 0; je 1f
-    mov rax, qword ptr [rsp+19]; bswap rax
-1:  mov r8d, dword ptr [rbx+304]; mov dword ptr [rsp+0], r8d
+    cmp qword ptr [rbx+24], 0; jne 1f
+    mov rax, qword ptr [rbx+72]; inc qword ptr [rbx+72]; jmp 11f
+1:  mov rax, qword ptr [rsp+120]
+11: mov r8d, dword ptr [rbx+304]; mov dword ptr [rsp+0], r8d
     mov r8, qword ptr [r12+0]; mov qword ptr [rsp+4], r8
     bswap rax; mov qword ptr [rsp+64], rax          # AAD13 at [rsp+64..76]
     mov cl, byte ptr [rsp+96]; mov byte ptr [rsp+72], cl
@@ -715,13 +768,13 @@ xtls_recv_record:
     call xpe_aes_gcm_raw
     add rsp, 48
     test rax, rax; js .Lxrr_dec_fail
-    mov rdx, qword ptr [rsp+96]; jmp 9f
+    mov rdx, qword ptr [rsp+96]; jmp .Lxrr_dec_ok
 
 .Lxrr_dec_cbc:
-    mov rax, qword ptr [rbx+72]; inc qword ptr [rbx+72]
-    cmp qword ptr [rbx+24], 0; je 1f
-    mov rax, qword ptr [rsp+19]; bswap rax
-1:  mov qword ptr [rsp+120], rax                    # seq64
+    cmp qword ptr [rbx+24], 0; jne 1f
+    mov rax, qword ptr [rbx+72]; inc qword ptr [rbx+72]; jmp 11f
+1:  mov rax, qword ptr [rsp+120]
+11: mov qword ptr [rsp+120], rax                    # seq64
     cmp qword ptr [rbx+48], 0x0301; je 2f
     cmp qword ptr [rsp+104], 48; jb .Lxrr_dec_fail
     mov rdi, rsp; mov rsi, r12; mov edx, 16; call xpe_memcpy
@@ -744,7 +797,15 @@ xtls_recv_record:
     push rax; call xtls_cbc_mac; add rsp, 8
     lea rdi, [rsp+32]; mov rsi, qword ptr [rsp+80]; add rsi, qword ptr [rsp+104]
     mov edx, 20; call xpe_ct_memcmp; test eax, eax; jnz .Lxrr_dec_fail
-    mov rax, qword ptr [rsp+104]; mov rdx, qword ptr [rsp+96]; jmp 9f
+    mov rax, qword ptr [rsp+104]; mov rdx, qword ptr [rsp+96]
+.Lxrr_dec_ok:
+    cmp qword ptr [rbx+24], 0; je 9f
+    push rax; push rdx
+    mov rdi, rbx; mov rsi, qword ptr [rsp+16+120]
+    call xtls_dtls_replay_accept
+    pop rdx; pop rcx
+    test eax, eax; jz .Lxrr_again
+    mov rax, rcx; jmp 9f
 
 .Lxrr_dec_ssl3:
     mov r11, qword ptr [rsp+104]; cmp r11, 20; jb .Lxrr_err
@@ -772,6 +833,7 @@ xtls_recv_record:
     mov rcx, qword ptr [rsp+136]; add rcx, 16; add rcx, qword ptr [rsp+120]
     mov dword ptr [rcx], eax
     mov rdi, qword ptr [rsp+136]; mov rsi, qword ptr [rsp+120]; add rsi, 20; lea rdx, [rsp+32]; call xpe_md5_raw
+    mov rdi, qword ptr [rsp+136]; xor esi, esi; mov rdx, qword ptr [rsp+120]; add rdx, 20; call xpe_memset
     lea rdi, [rsp+32]; mov rsi, r12; mov edx, 16; call xpe_ct_memcmp
     test eax, eax; jnz .Lxrr_err
     mov rdi, qword ptr [rsp+80]; lea rsi, [r12+16]; mov rdx, qword ptr [rsp+120]; call xpe_memcpy
