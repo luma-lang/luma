@@ -16,7 +16,7 @@ PROGRAMS = ("string_lifetime", "string_scan", "reduction_order", "float_struct",
             "vec_sum", "vec_slice_args", "opt_edge_cases", "str_reclaim", "optional_length",
             "borrowed_containers", "rand_reduction", "unsigned_math", "short_circuit",
             "expression_calls", "float_expressions", "contextual_names", "inline_alias",
-            "inline_trailing_branch",
+            "inline_trailing_branch", "inline_budget",
             "template_strings", "struct_methods", "generics", "functional", "vec_opt_agg",
             "memory_intrinsics", "frame_copy", "shift_assign", "frame_operands", "signed_constants",
             "mut_struct_fields", "nested_structs", "early_continue", "string_mutation", "string_rewind",
@@ -104,6 +104,10 @@ def main():
                                check=True, timeout=90)
                 passed += 1
                 print("PASS linux-kernel hosted builtins and zero-syscall check")
+                subprocess.run([sys.executable, ROOT / "tests/regressions/inline_budget.py", build[0]],
+                               check=True, timeout=90)
+                passed += 1
+                print("PASS nested inline budget register preservation")
                 subprocess.run([sys.executable, ROOT / "tests/cli/packages.py", build[0]],
                                check=True, timeout=90)
                 passed += 1

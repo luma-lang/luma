@@ -183,6 +183,11 @@ if python3 "$ROOT/tests/regressions/saved_registers.py" "$LUMA"; then
 else
     fail "Register values lost across a call"
 fi
+if python3 "$ROOT/tests/regressions/inline_budget.py" "$LUMA"; then
+    ok "Nested inlining preserves registers across the inline budget boundary"
+else
+    fail "Nested inlining lost values across the inline budget boundary"
+fi
 if python3 "$ROOT/tests/regressions/boot_sector.py" "$LUMA"; then
     ok "A boot sector prints every line"
 else
@@ -2157,6 +2162,12 @@ if command -v qemu-aarch64 >/dev/null 2>&1; then
         ok "--no-overflow-checks wraps overflow on qemu-aarch64 while bounds checks still trap (exit 101)"
     else
         fail "--no-overflow-checks arm64 mismatch: out=[$NO_OVF_A64_OUT] dw_rc=$DW_A64_RC"
+    fi
+
+    if python3 "$ROOT/tests/regressions/inline_budget.py" "$LUMA" linux-arm64 qemu-aarch64; then
+        ok "Nested inlining preserves registers across the inline budget boundary on qemu-aarch64"
+    else
+        fail "Nested inlining lost values across the inline budget boundary on qemu-aarch64"
     fi
 
     "$LUMA" build --target linux-arm64 "$ROOT/tests/run/floats.lm" -o "$TMP/floats_a64" >/dev/null
