@@ -602,47 +602,116 @@ write_entire_file:
 .Lwef_direct:
 .if HOST_WIN64 == 0
     # Refuse to follow symlinks or aliased files directly in world-writable
-    # /tmp, /var/tmp, or /private/tmp (including repeated '/' and '/./' prefixes)
+    # /tmp, /var/tmp, /private/tmp, or /private/var/tmp by normalizing the
+    # absolute path (collapsing '//', '/./', and '/../') into g_wef_tmp_path.
     cmp byte ptr [rbx], '/'
     jne .Lwef_direct_open
-    mov rcx, rbx
-1:  cmp byte ptr [rcx], '/'
-    jne 2f
+    lea rdi, [rip + g_wef_tmp_path]
+    mov byte ptr [rdi], '/'
+    mov r8d, 1                      # normalized length (always >= 1, [rdi] == '/')
+    mov rsi, rbx
+.Lwef_norm_loop:
+    movzx eax, byte ptr [rsi]
+    cmp al, '/'
+    jne .Lwef_norm_comp
+    inc rsi
+    jmp .Lwef_norm_loop
+.Lwef_norm_comp:
+    test al, al
+    jz .Lwef_norm_done
+    mov rdx, rsi                    # component start
+    xor ecx, ecx                    # component length
+.Lwef_norm_scan:
+    movzx eax, byte ptr [rsi]
+    test al, al
+    jz .Lwef_norm_got
+    cmp al, '/'
+    je .Lwef_norm_got
+    inc rsi
     inc rcx
-    jmp 1b
-2:  # Optional "var/" or "private/" prefix before "tmp/"
-    cmp byte ptr [rcx + 0], 'v'
-    jne 3f
-    cmp byte ptr [rcx + 1], 'a'
-    jne 3f
-    cmp byte ptr [rcx + 2], 'r'
-    jne 3f
-    cmp byte ptr [rcx + 3], '/'
-    jne 3f
-    add rcx, 4
-    jmp 4f
-3:  cmp byte ptr [rcx + 0], 'p'
-    jne 5f
+    jmp .Lwef_norm_scan
+.Lwef_norm_got:
+    # Drop "." component
+    cmp rcx, 1
+    jne .Lwef_norm_chk_dd
+    cmp byte ptr [rdx], '.'
+    je .Lwef_norm_loop
+.Lwef_norm_chk_dd:
+    # Pop previous component on ".." (clamped at root '/')
+    cmp rcx, 2
+    jne .Lwef_norm_append
+    cmp byte ptr [rdx], '.'
+    jne .Lwef_norm_append
+    cmp byte ptr [rdx + 1], '.'
+    jne .Lwef_norm_append
+    cmp r8, 1
+    jbe .Lwef_norm_loop
+.Lwef_norm_pop:
+    dec r8
+    cmp r8, 1
+    jbe .Lwef_norm_loop
+    cmp byte ptr [rdi + r8], '/'
+    jne .Lwef_norm_pop
+    jmp .Lwef_norm_loop
+.Lwef_norm_append:
+    mov rax, r8
+    cmp r8, 1
+    jbe .Lwef_norm_chk_len
+    inc rax                         # space for separating '/'
+.Lwef_norm_chk_len:
+    add rax, rcx
+    cmp rax, 4095
+    jae .Lwef_direct_refuse
+    cmp r8, 1
+    jbe .Lwef_norm_copy
+    mov byte ptr [rdi + r8], '/'
+    inc r8
+.Lwef_norm_copy:
+    xor r9d, r9d
+.Lwef_norm_cp_loop:
+    cmp r9, rcx
+    jae .Lwef_norm_loop
+    movzx eax, byte ptr [rdx + r9]
+    mov byte ptr [rdi + r8], al
+    inc r8
+    inc r9
+    jmp .Lwef_norm_cp_loop
+.Lwef_norm_done:
+    mov byte ptr [rdi + r8], 0
+    # Check for /tmp/<leaf>, /var/tmp/<leaf>, /private/tmp/<leaf>, or /private/var/tmp/<leaf>
+    lea rcx, [rdi + 1]
+    # Optional "private/"
+    cmp byte ptr [rcx + 0], 'p'
+    jne .Lwef_chk_var
     cmp byte ptr [rcx + 1], 'r'
-    jne 5f
+    jne .Lwef_chk_var
     cmp byte ptr [rcx + 2], 'i'
-    jne 5f
+    jne .Lwef_chk_var
     cmp byte ptr [rcx + 3], 'v'
-    jne 5f
+    jne .Lwef_chk_var
     cmp byte ptr [rcx + 4], 'a'
-    jne 5f
+    jne .Lwef_chk_var
     cmp byte ptr [rcx + 5], 't'
-    jne 5f
+    jne .Lwef_chk_var
     cmp byte ptr [rcx + 6], 'e'
-    jne 5f
+    jne .Lwef_chk_var
     cmp byte ptr [rcx + 7], '/'
-    jne 5f
+    jne .Lwef_chk_var
     add rcx, 8
-4:  cmp byte ptr [rcx], '/'
-    jne 5f
-    inc rcx
-    jmp 4b
-5:  cmp byte ptr [rcx + 0], 't'
+.Lwef_chk_var:
+    # Optional "var/"
+    cmp byte ptr [rcx + 0], 'v'
+    jne .Lwef_chk_tmp
+    cmp byte ptr [rcx + 1], 'a'
+    jne .Lwef_chk_tmp
+    cmp byte ptr [rcx + 2], 'r'
+    jne .Lwef_chk_tmp
+    cmp byte ptr [rcx + 3], '/'
+    jne .Lwef_chk_tmp
+    add rcx, 4
+.Lwef_chk_tmp:
+    # Required "tmp/"
+    cmp byte ptr [rcx + 0], 't'
     jne .Lwef_direct_open
     cmp byte ptr [rcx + 1], 'm'
     jne .Lwef_direct_open
@@ -651,28 +720,15 @@ write_entire_file:
     cmp byte ptr [rcx + 3], '/'
     jne .Lwef_direct_open
     add rcx, 4
-6:  cmp byte ptr [rcx], '/'
-    je 7f
-    cmp byte ptr [rcx], '.'
-    jne 8f
-    cmp byte ptr [rcx + 1], '/'
-    jne 8f
-    add rcx, 2
-    jmp 6b
-7:  inc rcx
-    jmp 6b
-8:  movzx eax, byte ptr [rcx]
+    # Refuse if there is no further '/' (single leaf directly under temp dir)
+.Lwef_chk_leaf:
+    movzx eax, byte ptr [rcx]
     test al, al
     jz .Lwef_direct_refuse
     cmp al, '/'
-    je 9f
+    je .Lwef_direct_open
     inc rcx
-    jmp 8b
-9:  inc rcx
-    cmp byte ptr [rcx], '/'
-    je 9b
-    cmp byte ptr [rcx], 0
-    jne .Lwef_direct_open
+    jmp .Lwef_chk_leaf
 .Lwef_direct_refuse:
     mov rax, -17
     jmp .Lwef_ret

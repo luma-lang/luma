@@ -3268,18 +3268,25 @@ json_validate:
     dec ebx
     xor eax, eax; ret
 
-# json_extract_int(rdi=val_ptr) -> rax
+# json_extract_int(rdi=val_ptr) -> rax (-1 on overflow or missing digit)
 json_extract_int:
-    xor eax, eax; xor r8d, r8d
+    xor eax, eax; xor r8d, r8d; xor r10d, r10d
+    mov r9, 0x0ccccccccccccccc              # INT64_MAX / 10 (922337203685477580)
     cmp byte ptr [rdi], '-'; jne 1f
     mov r8d, 1; inc rdi
 1:  movzx ecx, byte ptr [rdi]
     sub ecx, '0'; cmp ecx, 9; ja 2f
+    mov r10d, 1
+    cmp rax, r9; ja 4f
     imul rax, rax, 10; add rax, rcx
+    js 4f
     inc rdi; jmp 1b
-2:  test r8d, r8d; jz 3f
+2:  test r10d, r10d; jz 4f
+    test r8d, r8d; jz 3f
     neg rax
 3:  ret
+4:  mov rax, -1
+    ret
 
 # ==============================================================================
 # Stdio Transport & Output Builder
@@ -3290,10 +3297,12 @@ lsp_getc:
     mov rax, qword ptr [rip + lsp_rpos]
     cmp rax, qword ptr [rip + lsp_rlen]
     jb .Lgc_hit
+.Lgc_read:
     mov edi, STDIN_FD
     mov rsi, qword ptr [rip + lsp_rbuf]
     mov edx, LSP_RBUF_CAP
     call sys_read
+    cmp rax, -4; je .Lgc_read               # retry on -EINTR
     test rax, rax; jle .Lgc_eof
     mov qword ptr [rip + lsp_rlen], rax
     mov qword ptr [rip + lsp_rpos], 0
@@ -3337,29 +3346,45 @@ lsp_read_msg:
     cmp al, 'A'; jb 11f; cmp al, 'Z'; ja 11f; or al, 0x20
 11: cmp al, byte ptr [r8 + rdx]; jne .Lrm_hdr_line
     inc edx; jmp 1b
-2:  lea rdi, [rcx + 15]
-3:  cmp byte ptr [rdi], ' '; jne 4f; inc rdi; jmp 3b
-4:  call json_extract_int
+2:  cmp ebx, 254; jae .Lrm_eof              # reject truncated Content-Length line
+    test r12, r12; jnz .Lrm_eof             # reject duplicate Content-Length header
+    lea rdi, [rcx + 15]
+.Lrm_cl_lws:
+    movzx eax, byte ptr [rdi]
+    cmp al, ' '; je .Lrm_cl_lws_adv
+    cmp al, 9; jne .Lrm_cl_digits
+.Lrm_cl_lws_adv:
+    inc rdi; jmp .Lrm_cl_lws
+.Lrm_cl_digits:
+    xor eax, eax
+    xor edx, edx                            # saw_digit
+.Lrm_cl_dig:
+    movzx ecx, byte ptr [rdi]
+    sub ecx, '0'
+    cmp ecx, 9; ja .Lrm_cl_tws
+    mov edx, 1
+    imul rax, rax, 10
+    add rax, rcx
+    cmp rax, LSP_IN_CAP; jae .Lrm_eof       # reject >= LSP_IN_CAP (prevents overflow)
+    inc rdi; jmp .Lrm_cl_dig
+.Lrm_cl_tws:
+    test edx, edx; jz .Lrm_eof              # require at least 1 ASCII digit
+    test rax, rax; jle .Lrm_eof             # reject 0
+.Lrm_cl_tws_loop:
+    movzx ecx, byte ptr [rdi]
+    test cl, cl; jz .Lrm_cl_ok
+    cmp cl, ' '; je .Lrm_cl_tws_adv
+    cmp cl, 9; jne .Lrm_eof                 # reject trailing garbage
+.Lrm_cl_tws_adv:
+    inc rdi; jmp .Lrm_cl_tws_loop
+.Lrm_cl_ok:
     mov r12, rax
     jmp .Lrm_hdr_line
 
 .Lrm_read_body:
-    test r12, r12; jle .Lrm_hdr_line
-    cmp r12, LSP_IN_CAP; jb 5f
-    # Discard oversized message body (>= 512 KiB), notify client, and keep serving (#109)
+    test r12, r12; jle .Lrm_eof
+    cmp r12, LSP_IN_CAP; jae .Lrm_eof
     xor r13d, r13d
-.Lrm_skip_big:
-    cmp r13, r12; jae .Lrm_big_done
-    call lsp_getc
-    cmp eax, -1; je .Lrm_eof
-    inc r13; jmp .Lrm_skip_big
-.Lrm_big_done:
-    call lsp_out_reset
-    lea rdi, [rip + .Lr_msg_toobig]; call lsp_out_cstr
-    call lsp_send_buf
-    xor r12d, r12d
-    jmp .Lrm_hdr_line
-5:  xor r13d, r13d
     mov rbx, qword ptr [rip + lsp_in_buf]
 6:  cmp r13, r12; jae 7f
     call lsp_getc
@@ -3496,6 +3521,7 @@ lsp_write_all:
 1:  test r12, r12; jle 2f
     mov edi, STDOUT_FD; mov rsi, rbx; mov rdx, r12
     call sys_write
+    cmp rax, -4; je 1b                      # retry on -EINTR
     test rax, rax; jle 2f
     add rbx, rax; sub r12, rax; jmp 1b
 2:  pop r12; pop rbx; ret

@@ -42,6 +42,8 @@ w64_runpath:    .space W64_UTF8_BYTES  # retained UTF-8 name across sys_rename s
 w64_quoted:     .space W64_UTF8_BYTES + 2
 w64_null_env:   .quad 0
 w64_cmdbuf:     .space W64_UTF8_BYTES                 # scratch command line for CreateProcessW
+w64_env_wbuf:   .space 8192                           # GetEnvironmentVariableW UTF-16 scratch (4096 WCHARs)
+w64_rm_wpath:   .space W64_WCHARS * 2                 # sys_rm_rf in-place UTF-16 path scratch
 
 SEC_TEXT
 
@@ -666,18 +668,220 @@ sys_release_mem:
 1:  xor eax, eax
     ret
 
-# sys_mkdir(rdi=path, rsi=mode) -> rax
+# sys_mkdir(rdi=path, rsi=mode) -> rax (0 ok, -17 on ERROR_ALREADY_EXISTS, -1 other error)
 .global sys_mkdir
 sys_mkdir:
     push rbp; mov rbp, rsp
     sub rsp, 32; and rsp, -16
     call w64_path
-    test eax, eax; jz 1f
+    test eax, eax; jz 2f
     xor edx, edx
     call CreateDirectoryW
-    test eax, eax; jz 1f
-    xor eax, eax; leave; ret
-1:  mov rax, -1; leave; ret
+    test eax, eax; jnz 1f
+    call GetLastError
+    cmp eax, 183; jne 2f                    # ERROR_ALREADY_EXISTS -> -EEXIST
+    mov rax, -17
+    leave; ret
+1:  xor eax, eax; leave; ret
+2:  mov rax, -1; leave; ret
+
+# sys_getenv(rdi=cstr_name, rsi=out_buf, rdx=out_cap) -> rax (out_buf if non-empty, or 0)
+.global sys_getenv
+sys_getenv:
+    push rbp; mov rbp, rsp
+    push r12; push r13
+    sub rsp, 64; and rsp, -16
+    test rdi, rdi; jz .Lsg_none
+    test rsi, rsi; jz .Lsg_none
+    cmp rdx, 2; jb .Lsg_none
+    mov r12, rsi                            # out_buf
+    mov r13, rdx                            # out_cap
+    mov eax, 0x7FFFFFFF
+    cmp r13, rax; jbe 1f
+    mov r13, rax
+1:  call w64_to_wide
+    test eax, eax; jz .Lsg_none
+    lea rdx, [rip + w64_env_wbuf]           # lpBuffer
+    mov r8d, 4096                           # nSize (WCHARs)
+    call GetEnvironmentVariableW
+    test eax, eax; jz .Lsg_none
+    cmp eax, 4095; jae .Lsg_none
+    mov ecx, W64_CP_UTF8
+    mov edx, 0x80                           # WC_ERR_INVALID_CHARS
+    lea r8, [rip + w64_env_wbuf]
+    mov r9d, -1
+    mov qword ptr [rsp + 32], r12           # out_buf
+    mov qword ptr [rsp + 40], r13           # out_cap
+    mov qword ptr [rsp + 48], 0
+    mov qword ptr [rsp + 56], 0
+    call WideCharToMultiByte
+    cmp eax, 2; jb .Lsg_none                # 0 on error/truncation, 1 on empty string
+    mov rax, r12
+    jmp .Lsg_ret
+.Lsg_none:
+    xor eax, eax
+.Lsg_ret:
+    lea rsp, [rbp - 16]
+    pop r13; pop r12
+    leave; ret
+
+# w64_rm_dir_rec(edi=dir_wlen, esi=depth) -> eax (0 ok, -1 err)
+# Recursively deletes directory in w64_rm_wpath[0..dir_wlen) without following reparse points.
+w64_rm_dir_rec:
+    cmp esi, 64; jae .Lwrm_depth_err
+    cmp edi, W64_WCHARS - 3; jae .Lwrm_depth_err
+    push rbp; mov rbp, rsp
+    push rbx; push r12; push r13; push r14; push r15
+    sub rsp, 640; and rsp, -16              # shadow [rsp+0..31], WIN32_FIND_DATAW [rsp+32..623]
+    mov r12d, edi                           # dir_wlen (excluding NUL)
+    mov r13d, esi                           # depth
+    lea r14, [rip + w64_rm_wpath]
+    mov r15d, r12d                          # prefix_wlen (after separator)
+    test r12d, r12d; jz .Lwrm_add_sep
+    movzx eax, word ptr [r14 + r12 * 2 - 2]
+    cmp eax, 92; je .Lwrm_add_star          # '\\'
+    cmp eax, 47; je .Lwrm_add_star          # '/'
+.Lwrm_add_sep:
+    mov word ptr [r14 + r12 * 2], 92        # '\\'
+    inc r15d
+.Lwrm_add_star:
+    mov word ptr [r14 + r15 * 2], 42        # '*'
+    mov word ptr [r14 + r15 * 2 + 2], 0
+    mov rcx, r14
+    lea rdx, [rsp + 32]
+    call FindFirstFileW
+    cmp rax, -1; jne .Lwrm_first
+    call GetLastError
+    cmp eax, 2; je .Lwrm_rmdir              # ERROR_FILE_NOT_FOUND (empty dir)
+    mov word ptr [r14 + r12 * 2], 0
+    jmp .Lwrm_err
+.Lwrm_first:
+    mov rbx, rax
+.Lwrm_item:
+    lea r8, [rsp + 32 + 44]                 # cFileName
+    cmp word ptr [r8], 46; jne .Lwrm_notdot # '.'
+    cmp word ptr [r8 + 2], 0; je .Lwrm_next
+    cmp word ptr [r8 + 2], 46; jne .Lwrm_notdot
+    cmp word ptr [r8 + 4], 0; je .Lwrm_next
+.Lwrm_notdot:
+    xor ecx, ecx
+1:  cmp word ptr [r8 + rcx * 2], 0; je 2f
+    inc ecx
+    jmp 1b
+2:  lea eax, [r15 + rcx]
+    cmp eax, W64_WCHARS - 3; jae .Lwrm_close_err
+    cmp r15d, r12d; je 3f
+    mov word ptr [r14 + r12 * 2], 92        # ensure '\\' separator
+3:  lea r9d, [r15 + rcx]                    # child_wlen
+    lea rdi, [r14 + r15 * 2]
+    mov rsi, r8
+    inc ecx                                 # copy NUL too
+    rep movsw
+    mov eax, dword ptr [rsp + 32]           # dwFileAttributes
+    test eax, 0x10; jz .Lwrm_file           # FILE_ATTRIBUTE_DIRECTORY
+    test eax, 0x400; jnz .Lwrm_reparse_dir  # FILE_ATTRIBUTE_REPARSE_POINT -> never recurse
+    mov edi, r9d
+    lea esi, [r13 + 1]
+    call w64_rm_dir_rec
+    jmp .Lwrm_next
+.Lwrm_reparse_dir:
+    mov rcx, r14
+    mov edx, 0x80                           # FILE_ATTRIBUTE_NORMAL
+    call SetFileAttributesW
+    mov rcx, r14
+    call RemoveDirectoryW
+    jmp .Lwrm_next
+.Lwrm_file:
+    mov rcx, r14
+    mov edx, 0x80                           # FILE_ATTRIBUTE_NORMAL (clear read-only)
+    call SetFileAttributesW
+    mov rcx, r14
+    call DeleteFileW
+.Lwrm_next:
+    mov rcx, rbx
+    lea rdx, [rsp + 32]
+    call FindNextFileW
+    test eax, eax; jnz .Lwrm_item
+    mov rcx, rbx
+    call FindClose
+.Lwrm_rmdir:
+    mov word ptr [r14 + r12 * 2], 0
+    mov rcx, r14
+    mov edx, 0x80                           # FILE_ATTRIBUTE_NORMAL
+    call SetFileAttributesW
+    mov rcx, r14
+    call RemoveDirectoryW
+    test eax, eax; jz .Lwrm_err
+    xor eax, eax
+    jmp .Lwrm_done
+.Lwrm_close_err:
+    mov rcx, rbx
+    call FindClose
+    mov word ptr [r14 + r12 * 2], 0
+.Lwrm_err:
+    mov eax, -1
+.Lwrm_done:
+    lea rsp, [rbp - 40]
+    pop r15; pop r14; pop r13; pop r12; pop rbx
+    leave; ret
+.Lwrm_depth_err:
+    mov eax, -1
+    ret
+
+# sys_rm_rf(rdi=cstr_dir_path) -> eax (0 ok or already absent, -1 on error)
+.global sys_rm_rf
+sys_rm_rf:
+    push rbp; mov rbp, rsp
+    push rbx
+    sub rsp, 40; and rsp, -16
+    test rdi, rdi; jz .Lsrm_err
+    cmp byte ptr [rdi], 0; je .Lsrm_err
+    call w64_path
+    test eax, eax; jz .Lsrm_err
+    cmp eax, W64_WCHARS - 3; ja .Lsrm_err
+    lea ebx, [rax - 1]                      # wchar len excluding NUL
+    mov rsi, rcx
+    lea rdi, [rip + w64_rm_wpath]
+    mov ecx, eax
+    rep movsw
+    lea rcx, [rip + w64_rm_wpath]
+    call GetFileAttributesW
+    cmp eax, -1; jne .Lsrm_exists
+    call GetLastError
+    cmp eax, 2; je .Lsrm_ok                 # ERROR_FILE_NOT_FOUND
+    cmp eax, 3; je .Lsrm_ok                 # ERROR_PATH_NOT_FOUND
+    jmp .Lsrm_err
+.Lsrm_exists:
+    test eax, 0x10; jz .Lsrm_file           # not a directory
+    test eax, 0x400; jnz .Lsrm_reparse_dir  # junction/symlink -> remove without recursing
+    mov edi, ebx
+    xor esi, esi
+    call w64_rm_dir_rec
+    jmp .Lsrm_ret
+.Lsrm_reparse_dir:
+    lea rcx, [rip + w64_rm_wpath]
+    mov edx, 0x80
+    call SetFileAttributesW
+    lea rcx, [rip + w64_rm_wpath]
+    call RemoveDirectoryW
+    test eax, eax; jz .Lsrm_err
+    jmp .Lsrm_ok
+.Lsrm_file:
+    lea rcx, [rip + w64_rm_wpath]
+    mov edx, 0x80
+    call SetFileAttributesW
+    lea rcx, [rip + w64_rm_wpath]
+    call DeleteFileW
+    test eax, eax; jz .Lsrm_err
+.Lsrm_ok:
+    xor eax, eax
+    jmp .Lsrm_ret
+.Lsrm_err:
+    mov eax, -1
+.Lsrm_ret:
+    lea rsp, [rbp - 8]
+    pop rbx
+    leave; ret
 
 # sys_unlink(rdi=path) -> rax
 .global sys_unlink

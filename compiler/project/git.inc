@@ -25,7 +25,11 @@ pg_rm_argv:  .space 4 * 8
 pg_verified: .space PK_MAX * 8
 pg_count:    .quad 0
 pg_has_ver:  .quad 0
+pg_stage_seq:.quad 0
 pg_err_buf:  .space PK_CAP + 256
+.if HOST_WIN64
+pg_win_env_buf: .space 4096
+.endif
 
 SEC_RODATA
 .Lpg_git:      .asciz "--git"
@@ -399,6 +403,11 @@ pg_parse_source:
 
 # pg_getenv(rdi=name_cstr) -> rax=value_cstr (non-empty) or 0
 pg_getenv:
+.if HOST_WIN64
+    lea rsi, [rip + pg_win_env_buf]
+    mov edx, 4096
+    jmp sys_getenv
+.else
     push rbx
     push r12
     mov r12, rdi
@@ -431,6 +440,7 @@ pg_getenv:
     pop r12
     pop rbx
     ret
+.endif
 
 # pg_resolve_version(rdi=dep_name_cstr, rsi=ver_cstr) -> rax=pg_paths slot or 0
 pg_resolve_version:
@@ -618,7 +628,10 @@ pg_check_head:
 
 # pg_cleanup_stage(): remove temporary staging directory pg_stage (.luma/tmp-*)
 pg_cleanup_stage:
-.if HOST_WIN64 == 0
+.if HOST_WIN64
+    lea rdi, [rip + pg_stage]
+    jmp sys_rm_rf
+.else
     push rbx
     mov rbx, qword ptr [rip + g_run_argv]
     lea rdi, [rip + pg_rm_argv]
@@ -634,8 +647,8 @@ pg_cleanup_stage:
     call sys_spawn_path
     mov qword ptr [rip + g_run_argv], rbx
     pop rbx
-.endif
     ret
+.endif
 
 # pg_materialize(rdi=Git dependency) -> 0 or error. Existing checkouts are
 # never reset. Fetch in a fresh directory, verify the pin and publish by rename.
@@ -643,6 +656,8 @@ pg_materialize:
     push rbx
     push r12
     push r13
+    push r14
+    push r15
     mov rbx, rdi
     # Check a shared checkout only once per invocation, including monorepos.
     lea r12, [rip + pg_verified]
@@ -670,26 +685,67 @@ pg_materialize:
     lea rdi, [rip + .Lpg_dir]
     mov esi, 0700
     call sys_mkdir
+    call sys_getpid
+    mov r14d, eax
+    xor r15d, r15d
     lea r13, [rip + pg_stage]
+.Lpgm_stage_try:
     mov rdi, r13
     lea rsi, [rip + .Lpg_tmp]
     call pk_append
-    call sys_getpid
-    lea rdi, [r13 + 10]
+    mov eax, r14d
     mov ecx, 8
-1:  rol eax, 4
+.Lpgm_pid_hex:
+    rol eax, 4
     mov edx, eax
     and edx, 15
-    add dl, 'a'
+    cmp dl, 10; jb 1f
+    add dl, 39                              # 'a' - 10 - '0'
+1:  add dl, '0'
     mov byte ptr [rdi], dl
     inc rdi
     dec ecx
-    jnz 1b
+    jnz .Lpgm_pid_hex
+    mov byte ptr [rdi], '-'
+    inc rdi
+    mov rax, qword ptr [rip + pg_stage_seq]
+    inc qword ptr [rip + pg_stage_seq]
+    mov r8, rdi
+    mov r9, 10
+.Lpgm_seq_div:
+    xor edx, edx
+    div r9
+    add dl, '0'
+    mov byte ptr [rdi], dl
+    inc rdi
+    test rax, rax
+    jnz .Lpgm_seq_div
     mov byte ptr [rdi], 0
+    lea rcx, [rdi - 1]
+.Lpgm_seq_rev:
+    cmp r8, rcx; jae .Lpgm_seq_done
+    mov al, byte ptr [r8]
+    mov dl, byte ptr [rcx]
+    mov byte ptr [r8], dl
+    mov byte ptr [rcx], al
+    inc r8
+    dec rcx
+    jmp .Lpgm_seq_rev
+.Lpgm_seq_done:
     mov rdi, r13
     mov esi, 0700
     call sys_mkdir
-    test eax, eax; jnz .Lpgm_stage
+    test rax, rax; jz .Lpgm_stage_ok
+    cmp rax, -17; je .Lpgm_stage_retry      # -EEXIST
+.if HOST_WIN64
+    cmp rax, -1; je .Lpgm_stage_retry
+.endif
+    jmp .Lpgm_stage
+.Lpgm_stage_retry:
+    inc r15d
+    cmp r15d, 64; jb .Lpgm_stage_try
+    jmp .Lpgm_stage
+.Lpgm_stage_ok:
     lea rdi, [rip + .Lpg_init_args]
     mov rsi, r13
     mov rdx, rbx
@@ -805,6 +861,8 @@ pg_materialize:
 .Lpgm_offline:
     lea rax, [rip + .Lpg_absent]
 .Lpgm_done:
+    pop r15
+    pop r14
     pop r13
     pop r12
     pop rbx
