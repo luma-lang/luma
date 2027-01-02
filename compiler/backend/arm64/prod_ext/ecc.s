@@ -1461,6 +1461,9 @@ ed_sc_reduce:
     ldp x8, x9, [sp, #64]
     stp x6, x7, [x23, #0]
     stp x8, x9, [x23, #16]
+    stp xzr, xzr, [sp, #48]
+    stp xzr, xzr, [sp, #64]
+    str xzr, [sp, #80]
     ldp x23, x24, [sp, #16]
     ldp x29, x30, [sp], #112
     ret
@@ -1520,6 +1523,10 @@ ed_sc_muladd:
     mov  x0, x23
     add  x1, sp, #48
     bl   ed_sc_reduce
+    stp  xzr, xzr, [sp, #48]
+    stp  xzr, xzr, [sp, #64]
+    stp  xzr, xzr, [sp, #80]
+    stp  xzr, xzr, [sp, #96]
     ldp x23, x24, [sp, #16]
     ldp x29, x30, [sp], #112
     ret

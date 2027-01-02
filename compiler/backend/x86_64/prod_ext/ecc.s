@@ -331,6 +331,10 @@ xed_sc_reduce:
     mov rax, qword ptr [rsp+8];  mov qword ptr [r12+8], rax
     mov rax, qword ptr [rsp+16]; mov qword ptr [r12+16], rax
     mov rax, qword ptr [rsp+24]; mov qword ptr [r12+24], rax
+    xor eax, eax
+    mov qword ptr [rsp+0], rax;  mov qword ptr [rsp+8], rax
+    mov qword ptr [rsp+16], rax; mov qword ptr [rsp+24], rax
+    mov qword ptr [rsp+32], rax
     add rsp, 48
     pop r15; pop r14; pop r12; pop rbx; pop rbp; ret
 
@@ -363,6 +367,11 @@ xed_sc_muladd:
     adc qword ptr [rsp+32], 0; adc qword ptr [rsp+40], 0
     adc qword ptr [rsp+48], 0; adc qword ptr [rsp+56], 0
     mov rdi, r12; mov rsi, rsp; call xed_sc_reduce
+    xor eax, eax
+    mov qword ptr [rsp+0], rax;  mov qword ptr [rsp+8], rax
+    mov qword ptr [rsp+16], rax; mov qword ptr [rsp+24], rax
+    mov qword ptr [rsp+32], rax; mov qword ptr [rsp+40], rax
+    mov qword ptr [rsp+48], rax; mov qword ptr [rsp+56], rax
     add rsp, 64
     pop r15; pop r14; pop r12; pop rbx; pop rbp; ret
 
