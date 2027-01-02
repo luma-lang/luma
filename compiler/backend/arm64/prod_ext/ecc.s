@@ -1168,7 +1168,12 @@ pe_x25519_raw:
     mov x0, #32
     mov x10, #-1
     cmp x9, #0
-    csel x0, x10, x0, eq
+    csel x23, x10, x0, eq
+    add x0, sp, #64
+    mov w1, #0
+    mov x2, #288
+    bl pe_memset
+    mov x0, x23
 
     ldp x27, x28, [sp, #48]
     ldp x25, x26, [sp, #32]
@@ -1457,6 +1462,9 @@ ed_sc_reduce:
     ldp x8, x9, [sp, #64]
     stp x6, x7, [x23, #0]
     stp x8, x9, [x23, #16]
+    stp xzr, xzr, [sp, #48]
+    stp xzr, xzr, [sp, #64]
+    str xzr, [sp, #80]
     ldp x23, x24, [sp, #16]
     ldp x29, x30, [sp], #112
     ret
@@ -1516,6 +1524,10 @@ ed_sc_muladd:
     mov  x0, x23
     add  x1, sp, #48
     bl   ed_sc_reduce
+    stp  xzr, xzr, [sp, #48]
+    stp  xzr, xzr, [sp, #64]
+    stp  xzr, xzr, [sp, #80]
+    stp  xzr, xzr, [sp, #96]
     ldp x23, x24, [sp, #16]
     ldp x29, x30, [sp], #112
     ret

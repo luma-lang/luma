@@ -153,6 +153,10 @@ pe_md5_raw:
 
     ldp x10, x11, [sp, #48]
     stp x10, x11, [x26]
+    add x0, sp, #48
+    mov w1, #0
+    mov x2, #80
+    bl pe_memset
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
     ldp x29, x30, [sp], #144
@@ -346,6 +350,14 @@ pe_hmac_64_raw:
     mov x2, x27
     ldr x9, [sp, #288]
     blr x9
+    mov x0, x28
+    mov w1, #0
+    add x2, x26, #64
+    bl pe_memset
+    add x0, sp, #64
+    mov w1, #0
+    mov x2, #224
+    bl pe_memset
 
     ldp x27, x28, [sp, #48]
     ldp x25, x26, [sp, #32]
@@ -589,6 +601,10 @@ pe_hkdf_expand_label_ex:
     b .Lph_lp
 
 .Lph_done:
+    add x0, sp, #64
+    mov w1, #0
+    mov x2, #400
+    bl pe_memset
     ldp x27, x28, [sp, #48]
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
@@ -792,6 +808,10 @@ pe_ssl3_prf:
     add x28, x28, #1
     b .Lssl3_lp
 .Lssl3_done:
+    add x0, sp, #64
+    mov w1, #0
+    mov x2, #296
+    bl pe_memset
     ldp x27, x28, [sp, #48]
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
@@ -1497,6 +1517,10 @@ pe_ed25519_pub_raw:
     mov x0, x24
     add x1, sp, #224
     bl ed_encode
+    add x0, sp, #32
+    mov w1, #0
+    mov x2, #64
+    bl pe_memset
     ldp x23, x24, [sp, #16]
     ldp x29, x30, [sp], #352
     ret
@@ -1584,6 +1608,10 @@ pe_ed25519_sign_raw:
     add x2, sp, #48
     add x3, sp, #208
     bl ed_sc_muladd
+    add x0, sp, #48
+    mov w1, #0
+    mov x2, #224
+    bl pe_memset
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
     ldp x29, x30, [sp, #0]
@@ -1722,6 +1750,7 @@ pe_tls_setup_cert:
     stp x23, x24, [sp, #16]
     stp x25, x26, [sp, #32]
     stp x27, x28, [sp, #48]
+    str xzr, [sp, #64]      // key_der heap ptr (scrubbed on all exit paths)
     mov x23, x0             // conn
     mov x24, x1             // certPem
     mov x25, x2             // keyPem
@@ -1741,6 +1770,7 @@ pe_tls_setup_cert:
     blr x20
     cbz x0, .Lsc_key_err
     mov x27, x0             // key_der buf (4096B — handles up to RSA-4096!)
+    str x27, [sp, #64]
     mov x0, x25
     mov x1, x27
     mov x2, #4096
@@ -1930,6 +1960,13 @@ pe_tls_setup_cert:
 .Lsc_key_err:
     mov x0, #-1
 .Lsc_ret:
+    mov x24, x0
+    ldr x0, [sp, #64]
+    cbz x0, 9f
+    mov w1, #0
+    mov x2, #4096
+    bl pe_memset
+9:  mov x0, x24
     ldp x27, x28, [sp, #48]
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]

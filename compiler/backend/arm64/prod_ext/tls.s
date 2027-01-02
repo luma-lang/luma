@@ -790,6 +790,10 @@ tls13_key_update:
     ldr x1, [sp, #96]
     mov x2, x24
     bl tls13_set_one_dir
+    add x0, sp, #48
+    mov w1, #0
+    mov x2, #48
+    bl pe_memset
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
     ldp x29, x30, [sp], #112
@@ -887,6 +891,10 @@ tls13_hs_schedule:
     add x14, x23, #TLS_HI_BASE
     add x2, x14, #(TLS_S_HS_SECRET - TLS_HI_BASE)
     bl tls13_set_keys
+    add x0, sp, #48
+    mov w1, #0
+    mov x2, #240
+    bl pe_memset
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
     ldp x29, x30, [sp], #320
@@ -929,7 +937,11 @@ tls13_finished_mac:
     bl pe_hmac_sha256_raw
     b 2f
 1:  bl pe_hmac_sha384_tls
-2:  mov x0, x26
+2:  add x0, sp, #48
+    mov w1, #0
+    mov x2, #96
+    bl pe_memset
+    mov x0, x26
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
     ldp x29, x30, [sp], #160
@@ -1002,6 +1014,10 @@ tls13_app_schedule:
     mov x5, x27
     mov x6, x26
     bl pe_hkdf_expand_label_ex
+    add x0, sp, #64
+    mov w1, #0
+    mov x2, #240
+    bl pe_memset
     ldp x27, x28, [sp, #48]
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
@@ -1275,6 +1291,10 @@ tls_legacy_derive:
     str w12, [x10]
 
 .Lld_done:
+    add x0, sp, #64
+    mov w1, #0
+    mov x2, #192
+    bl pe_memset
     ldp x27, x28, [sp, #48]
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
@@ -1530,7 +1550,13 @@ tls_hs_ssl2_client:
     mov x0, #0
     b 9f
 8:  mov x0, #TLS_ERR_HS_FAIL
-9:  ldp x23, x24, [sp, #16]
+9:  mov x23, x0
+    add x0, sp, #32
+    mov w1, #0
+    mov x2, #208
+    bl pe_memset
+    mov x0, x23
+    ldp x23, x24, [sp, #16]
     ldp x29, x30, [sp], #256
     ret
 
@@ -1687,7 +1713,13 @@ tls_hs_ssl2_server:
     mov x0, #0
     b 9f
 8:  mov x0, #TLS_ERR_HS_FAIL
-9:  ldp x23, x24, [sp, #16]
+9:  mov x23, x0
+    add x0, sp, #32
+    mov w1, #0
+    mov x2, #208
+    bl pe_memset
+    mov x0, x23
+    ldp x23, x24, [sp, #16]
     ldp x29, x30, [sp], #256
     ret
 
@@ -1897,7 +1929,10 @@ tls_sign_server_msg:
     strb wzr, [x24, #2]
     mov w9, #64
     strb w9, [x24, #3]
-    add x0, x23, #TLS_KEY_PRIV
+    ldr x0, [x23, #2136]    // seed_ptr (&srv->TLS_KEY_PRIV) or 0 for wrapFd
+    add x9, x23, #TLS_KEY_PRIV
+    cmp x0, #0
+    csel x0, x9, x0, eq
     add x3, x24, #4
     bl pe_ed25519_sign_raw
     mov x0, #68
@@ -1909,7 +1944,10 @@ tls_sign_server_msg:
     strb w9, [x24, #0]
     mov w9, #0x03
     strb w9, [x24, #1]
-    add x0, x23, #TLS_KEY_PRIV
+    ldr x0, [x23, #2136]    // seed_ptr (&srv->TLS_KEY_PRIV) or 0 for wrapFd
+    add x9, x23, #TLS_KEY_PRIV
+    cmp x0, #0
+    csel x0, x9, x0, eq
     add x3, x24, #4
     bl pe_ecdsa_p256_sign_der
     cmp x0, #0
@@ -3707,6 +3745,21 @@ tls_handshake_client:
     mov x0, x23
     bl tls_fail_alert
 .Lhc_ret:
+    mov x24, x0
+    add x0, x23, #928       // wipe handshake/master secrets
+    mov w1, #0
+    mov x2, #112
+    bl pe_memset
+    add x14, x23, #TLS_HI_BASE
+    add x0, x14, #(TLS_S_HS_SECRET - TLS_HI_BASE)
+    mov w1, #0
+    mov x2, #48
+    bl pe_memset
+    add x0, sp, #64         // wipe ephemeral X25519/P-256 priv, shared secret, app secrets
+    mov w1, #0
+    mov x2, #896
+    bl pe_memset
+    mov x0, x24
     ldp x27, x28, [sp, #48]
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
@@ -4881,6 +4934,23 @@ tls_handshake_server:
     mov x0, x23
     bl tls_fail_alert
 .Lhs_ret:
+    mov x24, x0
+    str xzr, [x23, #2136]   // drop seed_ptr
+    add x14, x23, #TLS_HI_BASE
+    str xzr, [x14, #(TLS_RSA_KEY_PTR - TLS_HI_BASE)]
+    add x0, x14, #(TLS_S_HS_SECRET - TLS_HI_BASE)
+    mov w1, #0
+    mov x2, #48
+    bl pe_memset
+    add x0, x23, #928       // wipe handshake/master secrets and any per-conn ed_seed/key_priv
+    mov w1, #0
+    mov x2, #144
+    bl pe_memset
+    add x0, sp, #64         // wipe ephemeral X25519 priv, shared secret, app secrets
+    mov w1, #0
+    mov x2, #608
+    bl pe_memset
+    mov x0, x24
     ldp x27, x28, [sp, #48]
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
@@ -5261,14 +5331,17 @@ tls_app_recv:
     mov x0, #TLS_ERR_INTERNAL
     b .Lpe_tls_conn_fail
 
-// Helper: copy server cert/key/chain fields from srv(x23) to conn(x28) (#89)
+// Helper: copy server cert/chain metadata from srv(x23) to conn(x28) (#89)
+// Keep private seed/key solely in srv; conn+2136 borrows &srv->TLS_KEY_PRIV during handshake only.
 .Ltls_copy_srv_cert:
     stp x29, x30, [sp, #-16]!
     mov x29, sp
-    add x0, x28, #TLS_KEY_PRIV
-    add x1, x23, #TLS_KEY_PRIV
-    mov x2, #1096
+    add x0, x28, #TLS_ED_PUB
+    add x1, x23, #TLS_ED_PUB
+    mov x2, #1064
     bl pe_memcpy
+    add x9, x23, #TLS_KEY_PRIV
+    str x9, [x28, #2136]    // seed_ptr -> srv->TLS_KEY_PRIV (cleared when handshake returns)
     add x14, x23, #TLS_HI_BASE
     add x15, x28, #TLS_HI_BASE
     ldr x9,  [x14, #(TLS_RSA_KEY_PTR - TLS_HI_BASE)]

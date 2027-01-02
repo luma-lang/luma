@@ -83,6 +83,7 @@ arm64_codegen:
 
     call a64_ensure_bufs
     mov qword ptr [rip + g_code_len], 0
+    mov qword ptr [rip + a64_max_patch_target], 0
     mov qword ptr [rip + g_rodata_len], 0
     call a64_ro_ht_reset
     mov qword ptr [rip + g_bss_size], 0
