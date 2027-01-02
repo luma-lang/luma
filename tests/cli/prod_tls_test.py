@@ -856,7 +856,7 @@ function main(): i64 {
         exp_ooo = ["m0", "m1", "m65"] + [f"m{i}" for i in range(64, 1, -1)] + [""]
         assert got_ooo == exp_ooo, (ver, "ooo", got_ooo)
         got_forged = run_relay_case(ver, "forged")
-        assert got_forged == ["OK:6", "ERR", "ERR", "OK:6", ""], (ver, "forged", got_forged)
+        assert got_forged == ["OK:6", "OK:6", ""], (ver, "forged", got_forged)
     print("[PASS] Phase 4: DTLS 1.0/1.2/1.3 anti-replay & 64-record out-of-order window")
 
 
