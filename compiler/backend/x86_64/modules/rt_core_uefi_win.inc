@@ -1092,11 +1092,13 @@
     inc rdx
     jmp .Lrp_cstr_lp
 .Lrp_wr:
-    test rdx, rdx
+    mov r9, rdx                     # macOS/FreeBSD syscall can clobber rdx with secondary return
+    test r9, r9
     jz .Lrp_wr_ret
 .Lrp_wr_lp:
     clc                             # ensure CF=0 before Linux syscall (macOS/FreeBSD set CF on error)
     mov edi, 2
+    mov rdx, r9
 .Lrt_panic_sys_w:
     mov eax, 1
     syscall
@@ -1104,7 +1106,7 @@
     test rax, rax
     jle .Lrp_wr_lin
     add rsi, rax
-    sub rdx, rax
+    sub r9, rax
     ja .Lrp_wr_lp
     ret
 .Lrp_wr_bsd:

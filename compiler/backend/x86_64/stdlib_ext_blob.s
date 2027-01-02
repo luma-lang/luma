@@ -1209,22 +1209,34 @@ Lxe_rand_secure_u64:
     mov qword ptr [rsp], 0
     cmp qword ptr [rbp - 96], 3; jae Lxe_rsu_d
     cmp qword ptr [rbp - 96], 1; je Lxe_rsu_m
+    mov r12, rsp
+    mov r14, 8
     cmp qword ptr [rbp - 96], 2; je Lxe_rsu_fbsd
 Lxe_rsu_lin:
-    mov rdi, rsp; mov esi, 8; xor edx, edx
+    test r14, r14; jz Lxe_rsu_d
+    mov rdi, r12; mov rsi, r14; xor edx, edx
     mov eax, 318                    # Linux getrandom
     syscall
     cmp rax, -4; je Lxe_rsu_lin
-    jmp Lxe_rsu_d
+    test rax, rax; jle Lxe_rsu_err
+    add r12, rax; sub r14, rax
+    jmp Lxe_rsu_lin
 Lxe_rsu_fbsd:
-    mov rdi, rsp; mov esi, 8; xor edx, edx
+    test r14, r14; jz Lxe_rsu_d
+    mov rdi, r12; mov rsi, r14; xor edx, edx
     mov eax, 563                    # FreeBSD getrandom
     syscall
-    jnc Lxe_rsu_d
+    jnc 1f
     cmp eax, 4; je Lxe_rsu_fbsd
-    jmp Lxe_rsu_d
+    jmp Lxe_rsu_err
+1:  test rax, rax; jle Lxe_rsu_err
+    add r12, rax; sub r14, rax
+    jmp Lxe_rsu_fbsd
 Lxe_rsu_m:
     mov rdi, rsp; mov esi, 8; mov eax, 0x20001f4; syscall
+    jnc Lxe_rsu_d
+Lxe_rsu_err:
+    mov qword ptr [rsp], 0
 Lxe_rsu_d:
     mov rax, qword ptr [rsp]
     add rsp, 16

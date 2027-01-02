@@ -319,6 +319,9 @@ xpe_aes_gcm_raw:
     mov rax, -1; jmp .Lxgcm_done
 8:  mov rax, qword ptr [rbp + 24]
 .Lxgcm_done:
+    mov rbx, rax
+    mov rdi, rsp; xor esi, esi; mov edx, 368; call xpe_memset
+    mov rax, rbx
     add rsp, 456
     pop r15; pop r14; pop r13; pop r12; pop rbx; pop rbp; ret
 
@@ -381,7 +384,10 @@ xpe_chacha20_xor:
 3:  cmp rcx, r9; jae 9f
     mov al, byte ptr [r14 + rcx]; xor al, byte ptr [rsp + rcx]; mov byte ptr [r15 + rcx], al
     inc rcx; jmp 3b
-9:  add rsp, 88
+9:  pxor xmm0, xmm0
+    movups xmmword ptr [rsp], xmm0; movups xmmword ptr [rsp + 16], xmm0
+    movups xmmword ptr [rsp + 32], xmm0; movups xmmword ptr [rsp + 48], xmm0
+    add rsp, 88
     pop r15; pop r14; pop r13; pop r12; pop rbx; pop rbp; ret
 
 # Poly1305 (64-bit mul mod 2^130-5, same exact layout as ARM64: [0]=r0,[8]=r1,[16]=h0,[24]=h1,[32]=h2,[40]=p0,[48]=p1)
@@ -490,7 +496,10 @@ xpe_chacha_poly_raw:
     mov rcx, qword ptr [rbp + 16]; mov r8, qword ptr [rbp + 32]; mov r9, qword ptr [rbp + 24]
     call xpe_chacha20_xor
     mov rax, qword ptr [rbp + 24]
-9:  lea rsp, [rbp - 40]
+9:  mov rbx, rax
+    mov rdi, rsp; xor esi, esi; mov edx, 144; call xpe_memset
+    mov rax, rbx
+    lea rsp, [rbp - 40]
     pop r15; pop r14; pop r13; pop r12; pop rbx; pop rbp; ret
 
 # ============================================================================
@@ -515,7 +524,9 @@ xpe_chacha_poly_raw:
 .Lxpe_aead_go:
     cmp qword ptr [r12 + 24], 12; jne .Lxpe_ret_neg1
     mov r9,  qword ptr [r12 + 56]                   # in_len
+    test r9, r9; js .Lxpe_ret_neg1
     mov r10, qword ptr [r12 + 72]                   # out_cap
+    test r10, r10; js .Lxpe_ret_neg1
     mov rdi, qword ptr [r12 + 48]                   # in_ptr
     mov rsi, qword ptr [r12 + 64]                   # out_ptr
     test r8d, r8d; jnz 1f

@@ -443,7 +443,7 @@ function main() {
         dst.push(0);
     }
 
-    // Non-zero source and destination offsets
+    // Non-zero source and destination offsets: returns dstOff + copied (3 + 6 = 9)
     const n1 = net.copyRange(dst, 3, src, 5, 6);
     println(n1);
     println(dst[2]);
@@ -451,31 +451,62 @@ function main() {
     println(dst[8]);
     println(dst[9]);
 
-    // Zero-length copy at boundary offsets
+    // Zero-length copy at boundary offsets: returns dstOff + 0 (16)
     const n0 = net.copyRange(dst, 16, src, 16, 0);
     println(n0);
 
-    // Overlapping backward shift (memmove unread tail to front of buffer)
+    // Clamping on short dst (availDst = 2 -> returns 6 + 2 = 8)
+    let shortDst: u8[8] = [0; 8];
+    const shortSrc: u8[8] = [11, 22, 33, 44, 55, 66, 77, 88];
+    const cDst = net.copyRange(shortDst, 6, shortSrc, 0, 4);
+    println(cDst);
+    println(shortDst[6]);
+    println(shortDst[7]);
+
+    // Clamping on short src (availSrc = 2 -> returns 1 + 2 = 3)
+    const cSrc = net.copyRange(shortDst, 1, shortSrc, 6, 4);
+    println(cSrc);
+    println(shortDst[1]);
+    println(shortDst[2]);
+    println(shortDst[3]);
+
+    // Offsets past buffer end clamp copied length to 0 and return dstOff
+    println(net.copyRange(shortDst, 10, shortSrc, 0, 4));
+    println(net.copyRange(shortDst, 2, shortSrc, 10, 4));
+
+    // Negative offsets or length return -1 without trapping
+    println(net.copyRange(shortDst, -1, shortSrc, 0, 2));
+    println(net.copyRange(shortDst, 0, shortSrc, -1, 2));
+    println(net.copyRange(shortDst, 0, shortSrc, 0, -1));
+
+    // Overlapping forward copy (dstOff < srcOff within same buffer): returns 0 + 5 = 5
     let buf: u8[8] = [10, 20, 30, 40, 50, 60, 70, 80];
-    net.copyRange(buf, 0, buf, 3, 5);
+    const rFwd = net.copyRange(buf, 0, buf, 3, 5);
+    println(rFwd);
     println(buf[0]);
     println(buf[4]);
 
-    // Overlapping forward shift (dstOff > srcOff within same buffer)
-    let fwd: u8[8] = [1, 2, 3, 4, 5, 6, 7, 8];
-    net.copyRange(fwd, 2, fwd, 0, 5);
-    println(fwd[0]);
-    println(fwd[2]);
-    println(fwd[6]);
-    println(fwd[7]);
+    // Overlapping backward copy (dstOff > srcOff within same buffer): returns 2 + 5 = 7
+    let bwd: u8[8] = [1, 2, 3, 4, 5, 6, 7, 8];
+    const rBwd = net.copyRange(bwd, 2, bwd, 0, 5);
+    println(rBwd);
+    println(bwd[0]);
+    println(bwd[2]);
+    println(bwd[6]);
+    println(bwd[7]);
 }
 """
     for release in (False, True):
         r = build_and_run(tmp, "e65_copy_range", src, release=release)
         assert r.returncode == 0 and r.stdout.splitlines() == [
-            "6", "0", "105", "110", "0", "0",
-            "40", "80",
-            "1", "1", "5", "8",
+            "9", "0", "105", "110", "0",
+            "16",
+            "8", "11", "22",
+            "3", "77", "88", "0",
+            "10", "2",
+            "-1", "-1", "-1",
+            "5", "40", "80",
+            "7", "1", "1", "5", "8",
         ], (release, r.returncode, r.stdout, r.stderr)
 
     # Const destination must be rejected at compile time (E0201)
@@ -491,25 +522,6 @@ function main() {
 """,
         "E0201",
     )
-
-    # Out-of-bounds traps
-    for tname, call in (
-        ("e65_oob_src", "net.copyRange(dst, 0, src, 6, 4);"),
-        ("e65_oob_dst", "net.copyRange(dst, 6, src, 0, 4);"),
-        ("e65_neg_off", "net.copyRange(dst, 0, src, -1, 2);"),
-        ("e65_neg_len", "net.copyRange(dst, 0, src, 0, -1);"),
-    ):
-        expect_trap(
-            tmp,
-            tname,
-            f"""import * as net from "net";
-function main() {{
-    let dst: u8[8] = [0; 8];
-    let src: u8[8] = [1; 8];
-    {call}
-}}
-""",
-        )
     print("PASS epic #65: net.copyRange")
 
 

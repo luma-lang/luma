@@ -193,8 +193,51 @@
     call .Lcc_call_stdlib_ext
     jmp .Lce_ret
 
+# Win64 time.sleepUs(us: i64): uses kernel32!Sleep(ms) with ceiling division (us + 999) / 1000.
+# Chunks waits to 0x7FFFFFFF ms so Sleep never sees INFINITE (0xFFFFFFFF).
+.Lwin_sleep_us_start:
+    test rax, rax
+    jle .Lwin_sleep_us_done
+    push rbp
+    mov rbp, rsp
+    push rbx
+    and rsp, -16
+    sub rsp, 32
+    dec rax
+    xor edx, edx
+    mov ecx, 1000
+    div rcx
+    inc rax
+    mov rbx, rax
+.Lwin_sleep_us_loop:
+    mov ecx, 0x7FFFFFFF
+    cmp rbx, rcx
+    cmovb rcx, rbx
+    sub rbx, rcx
+    .byte 0xff, 0x15; .long 0
+.Lwin_sleep_us_call:
+    test rbx, rbx
+    jnz .Lwin_sleep_us_loop
+    lea rsp, [rbp - 8]
+    pop rbx
+    pop rbp
+.Lwin_sleep_us_done:
+.Lwin_sleep_us_end:
+
 # 1-arg stdlib_ext ops: sha256(0), b64Enc(4), hexEnc(6), sleepUs(11), rand.seed(12), basename(18), dirname(19), ext(20)
 .Lcc_se_1arg:
+    cmp ebx, BUILTIN_TIME_SLEEP_US; jne .Lcc_se_1arg_common
+    cmp qword ptr [rip + g_target], TARGET_WINDOWS_X64; jne .Lcc_se_1arg_common
+    call cg_expr_a
+    mov r13, qword ptr [rip + g_code_len]
+    lea rdi, [rip + .Lwin_sleep_us_start]
+    mov esi, .Lwin_sleep_us_end - .Lwin_sleep_us_start
+    call emit_bytes
+    mov edi, .Lwin_sleep_us_call - .Lwin_sleep_us_start - 4
+    add edi, r13d
+    mov esi, PATCH_IAT; mov edx, WIN_IAT_SLEEP; call patch_add_plain
+    jmp .Lce_ret
+.Lcc_se_1arg_common:
     mov r14d, 0;  cmp ebx, BUILTIN_CRYPTO_SHA256; je 1f
     mov r14d, 24; cmp ebx, BUILTIN_CRYPTO_MD5;    je 1f
     mov r14d, 4;  cmp ebx, BUILTIN_ENC_B64_ENC;   je 1f

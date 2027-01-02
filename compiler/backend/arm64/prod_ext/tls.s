@@ -575,8 +575,20 @@ tls_fail_alert:
     mov x2, #47             // illegal_parameter
     b 8f
 7:  cmn x24, #9             // TLS_ERR_INTERNAL
-    b.ne 9f
+    b.ne 71f
     mov x2, #80             // internal_error
+    b 8f
+71: cmn x24, #12            // TLS_ERR_BAD_CERT
+    b.ne 72f
+    mov x2, #42             // bad_certificate
+    b 8f
+72: cmn x24, #13            // TLS_ERR_CERT_EXPIRED
+    b.ne 73f
+    mov x2, #45             // certificate_expired
+    b 8f
+73: cmn x24, #14            // TLS_ERR_UNKNOWN_CA
+    b.ne 9f
+    mov x2, #48             // unknown_ca
 8:  // Ensure record version is initialized before sending alert
     ldr x9, [x23, #TLS_NEG_VER]
     cbnz x9, 81f
@@ -790,6 +802,10 @@ tls13_key_update:
     ldr x1, [sp, #96]
     mov x2, x24
     bl tls13_set_one_dir
+    add x0, sp, #48
+    mov w1, #0
+    mov x2, #48
+    bl pe_memset
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
     ldp x29, x30, [sp], #112
@@ -887,6 +903,10 @@ tls13_hs_schedule:
     add x14, x23, #TLS_HI_BASE
     add x2, x14, #(TLS_S_HS_SECRET - TLS_HI_BASE)
     bl tls13_set_keys
+    add x0, sp, #48
+    mov w1, #0
+    mov x2, #240
+    bl pe_memset
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
     ldp x29, x30, [sp], #320
@@ -929,7 +949,11 @@ tls13_finished_mac:
     bl pe_hmac_sha256_raw
     b 2f
 1:  bl pe_hmac_sha384_tls
-2:  mov x0, x26
+2:  add x0, sp, #48
+    mov w1, #0
+    mov x2, #96
+    bl pe_memset
+    mov x0, x26
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
     ldp x29, x30, [sp], #160
@@ -1002,6 +1026,10 @@ tls13_app_schedule:
     mov x5, x27
     mov x6, x26
     bl pe_hkdf_expand_label_ex
+    add x0, sp, #64
+    mov w1, #0
+    mov x2, #240
+    bl pe_memset
     ldp x27, x28, [sp, #48]
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
@@ -1275,6 +1303,10 @@ tls_legacy_derive:
     str w12, [x10]
 
 .Lld_done:
+    add x0, sp, #64
+    mov w1, #0
+    mov x2, #192
+    bl pe_memset
     ldp x27, x28, [sp, #48]
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
@@ -1410,6 +1442,7 @@ tls_hs_ssl2_client:
     b.lt 8f
     mov x0, #2048
     blr x20
+    cbz x0, 8f
     mov x24, x0
     mov x0, x23
     mov x1, x24
@@ -1530,7 +1563,13 @@ tls_hs_ssl2_client:
     mov x0, #0
     b 9f
 8:  mov x0, #TLS_ERR_HS_FAIL
-9:  ldp x23, x24, [sp, #16]
+9:  mov x23, x0
+    add x0, sp, #32
+    mov w1, #0
+    mov x2, #208
+    bl pe_memset
+    mov x0, x23
+    ldp x23, x24, [sp, #16]
     ldp x29, x30, [sp], #256
     ret
 
@@ -1554,6 +1593,7 @@ tls_hs_ssl2_server:
     ldr x24, [x23, #TLS_CERT_LEN]
     add x0, x24, #64
     blr x20
+    cbz x0, 8f
     str x0, [sp, #240]
     mov w9, #4
     strb w9, [x0, #0]
@@ -1687,7 +1727,13 @@ tls_hs_ssl2_server:
     mov x0, #0
     b 9f
 8:  mov x0, #TLS_ERR_HS_FAIL
-9:  ldp x23, x24, [sp, #16]
+9:  mov x23, x0
+    add x0, sp, #32
+    mov w1, #0
+    mov x2, #208
+    bl pe_memset
+    mov x0, x23
+    ldp x23, x24, [sp, #16]
     ldp x29, x30, [sp], #256
     ret
 
@@ -1897,7 +1943,10 @@ tls_sign_server_msg:
     strb wzr, [x24, #2]
     mov w9, #64
     strb w9, [x24, #3]
-    add x0, x23, #TLS_KEY_PRIV
+    ldr x0, [x23, #2136]    // seed_ptr (&srv->TLS_KEY_PRIV) or 0 for wrapFd
+    add x9, x23, #TLS_KEY_PRIV
+    cmp x0, #0
+    csel x0, x9, x0, eq
     add x3, x24, #4
     bl pe_ed25519_sign_raw
     mov x0, #68
@@ -1909,7 +1958,10 @@ tls_sign_server_msg:
     strb w9, [x24, #0]
     mov w9, #0x03
     strb w9, [x24, #1]
-    add x0, x23, #TLS_KEY_PRIV
+    ldr x0, [x23, #2136]    // seed_ptr (&srv->TLS_KEY_PRIV) or 0 for wrapFd
+    add x9, x23, #TLS_KEY_PRIV
+    cmp x0, #0
+    csel x0, x9, x0, eq
     add x3, x24, #4
     bl pe_ecdsa_p256_sign_der
     cmp x0, #0
@@ -1963,11 +2015,21 @@ tls_sign_server_msg:
 // 4b. X.509 Leaf Cert Parser, SAN/CN Hostname Matcher, Server Sig Verify,
 //     Cipher Suite & RFC 8446 §4.1.3 Downgrade Sentinel Validator (C7, H10)
 // ============================================================================
-.Loid_ed25519_3:  .byte 0x2B,0x65,0x70
-.Loid_ecpubkey_7: .byte 0x2A,0x86,0x48,0xCE,0x3D,0x02,0x01
-.Loid_p256_8:     .byte 0x2A,0x86,0x48,0xCE,0x3D,0x03,0x01,0x07
-.Loid_san_3:      .byte 0x55,0x1D,0x11
-.Loid_cn_3:       .byte 0x55,0x04,0x03
+.Loid_ed25519_3:       .byte 0x2B,0x65,0x70
+.Loid_ecpubkey_7:      .byte 0x2A,0x86,0x48,0xCE,0x3D,0x02,0x01
+.Loid_p256_8:          .byte 0x2A,0x86,0x48,0xCE,0x3D,0x03,0x01,0x07
+.Loid_ecdsa_sha256_8:  .byte 0x2A,0x86,0x48,0xCE,0x3D,0x04,0x03,0x02
+.Loid_san_3:           .byte 0x55,0x1D,0x11
+.Loid_bc_3:            .byte 0x55,0x1D,0x13
+.Loid_cn_3:            .byte 0x55,0x04,0x03
+.Lstr_proc_environ:    .asciz "/proc/self/environ"
+.Lstr_env_luma_ca:     .ascii "LUMA_TLS_CA_FILE="
+.Lstr_env_ssl_ca:      .ascii "SSL_CERT_FILE="
+.Lstr_ca_path0:        .asciz "/etc/ssl/cert.pem"
+.Lstr_ca_path1:        .asciz "/etc/ssl/certs/ca-certificates.crt"
+.Lstr_ca_path2:        .asciz "/etc/pki/tls/certs/ca-bundle.crt"
+.Lstr_ca_path3:        .asciz "/etc/ssl/ca-bundle.pem"
+.Lstr_pem_begin_cert:  .ascii "-----BEGIN CERTIFICATE-----"
 .p2align 3
 .Ltls_dg_12:      .byte 0x44,0x4F,0x57,0x4E,0x47,0x52,0x44,0x01  // "DOWNGRD\x01"
 .Ltls_dg_11:      .byte 0x44,0x4F,0x57,0x4E,0x47,0x52,0x44,0x00  // "DOWNGRD\x00"
@@ -2080,298 +2142,673 @@ tls_dns_match:
 8:  mov x0, #0
     ret
 
-// tls_parse_verify_leaf_cert(x0=der, x1=dlen, x2=host, x3=hlen, x4=out_pub65)
-//   -> x0=1 (Ed25519), 2 (P-256), or -1 (invalid cert / unsupported key / hostname mismatch)
-tls_parse_verify_leaf_cert:
-    stp x29, x30, [sp, #-144]!
+// tls_parse_2d(x0=ptr) -> x0=0..99 or -1
+tls_parse_2d:
+    ldrb w1, [x0, #0]
+    sub w1, w1, #'0'
+    cmp w1, #9
+    b.hi 8f
+    ldrb w2, [x0, #1]
+    sub w2, w2, #'0'
+    cmp w2, #9
+    b.hi 8f
+    mov w3, #10
+    madd w0, w1, w3, w2
+    ret
+8:  mov x0, #-1
+    ret
+
+// tls_parse_asn1_time(x0=tag, x1=val_ptr, x2=val_len) -> x0=epoch_sec, x1=0 ok | -1 err
+tls_parse_asn1_time:
+    stp x29, x30, [sp, #-112]!
     mov x29, sp
     stp x23, x24, [sp, #16]
     stp x25, x26, [sp, #32]
     stp x27, x28, [sp, #48]
-    // [sp+64]=host, [sp+72]=hlen, [sp+80]=out_pub65, [sp+88]=subj_ptr, [sp+96]=subj_end,
-    // [sp+104]=san_ptr, [sp+112]=san_end, [sp+120]=key_type, [sp+128]=tbs_cur, [sp+136]=tbs_end
-    str x2, [sp, #64]
-    str x3, [sp, #72]
-    str x4, [sp, #80]
-    str xzr, [sp, #104]
-    str xzr, [sp, #112]
-    str xzr, [sp, #120]
+    // [sp+64]=year, [sp+72]=mon, [sp+80]=day, [sp+88]=hr, [sp+96]=min, [sp+104]=sec
+    mov x23, x1
+    cmp x0, #0x17
+    b.eq .Lpat_utc
+    cmp x0, #0x18
+    b.eq .Lpat_gen
+    b .Lpat_err
+.Lpat_utc:
+    cmp x2, #13
+    b.ne .Lpat_err
+    ldrb w9, [x23, #12]
+    cmp w9, #'Z'
+    b.ne .Lpat_err
+    mov x0, x23
+    bl tls_parse_2d
+    cmp x0, #0
+    b.lt .Lpat_err
+    cmp x0, #50
+    b.hs 1f
+    add x0, x0, #2000
+    b 2f
+1:  add x0, x0, #1900
+2:  str x0, [sp, #64]
+    add x23, x23, #2
+    b .Lpat_rest
+.Lpat_gen:
+    cmp x2, #15
+    b.ne .Lpat_err
+    ldrb w9, [x23, #14]
+    cmp w9, #'Z'
+    b.ne .Lpat_err
+    mov x0, x23
+    bl tls_parse_2d
+    cmp x0, #0
+    b.lt .Lpat_err
+    mov x9, #100
+    mul x24, x0, x9
+    add x0, x23, #2
+    bl tls_parse_2d
+    cmp x0, #0
+    b.lt .Lpat_err
+    add x0, x24, x0
+    str x0, [sp, #64]
+    add x23, x23, #4
+.Lpat_rest:
+    mov x0, x23
+    bl tls_parse_2d
+    cmp x0, #1
+    b.lt .Lpat_err
+    cmp x0, #12
+    b.gt .Lpat_err
+    str x0, [sp, #72]               // month 1..12
+    add x0, x23, #2
+    bl tls_parse_2d
+    cmp x0, #0
+    b.lt .Lpat_err
+    str x0, [sp, #80]               // day
+    add x0, x23, #4
+    bl tls_parse_2d
+    cmp x0, #0
+    b.lt .Lpat_err
+    cmp x0, #23
+    b.gt .Lpat_err
+    str x0, [sp, #88]               // hour 0..23
+    add x0, x23, #6
+    bl tls_parse_2d
+    cmp x0, #0
+    b.lt .Lpat_err
+    cmp x0, #59
+    b.gt .Lpat_err
+    str x0, [sp, #96]               // min 0..59
+    add x0, x23, #8
+    bl tls_parse_2d
+    cmp x0, #0
+    b.lt .Lpat_err
+    cmp x0, #59
+    b.gt .Lpat_err
+    str x0, [sp, #104]              // sec 0..59
 
-    // 1. Certificate SEQUENCE
-    add x1, x0, x1
+    // Validate day <= max_day(year, month)
+    ldr x9, [sp, #72]               // month
+    mov x10, #31
+    cmp x9, #4
+    b.eq 30f
+    cmp x9, #6
+    b.eq 30f
+    cmp x9, #9
+    b.eq 30f
+    cmp x9, #11
+    b.eq 30f
+    cmp x9, #2
+    b.ne 31f
+    mov x10, #28
+    ldr x11, [sp, #64]              // year
+    tst x11, #3
+    b.ne 31f
+    mov x12, #100
+    udiv x13, x11, x12
+    msub x14, x13, x12, x11
+    cbnz x14, 29f
+    mov x12, #400
+    udiv x13, x11, x12
+    msub x14, x13, x12, x11
+    cbnz x14, 31f
+29: mov x10, #29
+    b 31f
+30: mov x10, #30
+31: ldr x9, [sp, #80]               // day
+    cmp x9, #1
+    b.lt .Lpat_err
+    cmp x9, x10
+    b.gt .Lpat_err
+
+    ldr x0, [sp, #64]
+    ldr x1, [sp, #72]
+    ldr x2, [sp, #80]
+    bl pe_days_from_civil
+    movz x9, #0x5180
+    movk x9, #0x1, lsl #16          // 86400
+    mul x0, x0, x9
+    ldr x9, [sp, #88]
+    mov x10, #3600
+    madd x0, x9, x10, x0
+    ldr x9, [sp, #96]
+    mov x10, #60
+    madd x0, x9, x10, x0
+    ldr x9, [sp, #104]
+    add x0, x0, x9
+    mov x1, #0
+    b .Lpat_ret
+.Lpat_err:
+    mov x0, #0
+    mov x1, #-1
+.Lpat_ret:
+    ldp x27, x28, [sp, #48]
+    ldp x25, x26, [sp, #32]
+    ldp x23, x24, [sp, #16]
+    ldp x29, x30, [sp], #112
+    ret
+
+// tls_parse_x509(x0=der, x1=dlen, x2=info256, x3=now_sec) -> x0=0 ok, -2 expired/not-yet-valid, -1 parse err
+// CertInfo (256B) layout matches x86_64:
+//   +0 tbs_ptr, +8 tbs_len, +16 issuer_ptr, +24 issuer_len, +32 subj_ptr, +40 subj_len,
+//   +48 subj_val_ptr, +56 subj_val_end, +64 not_before, +72 not_after, +80 key_type,
+//   +88 sig_alg, +96 sig_ptr, +104 sig_len, +112 san_ptr, +120 san_end,
+//   +128 is_ca, +136 pathlen, +144 cert_der, +152 cert_len, +160 pub_key[72]
+tls_parse_x509:
+    stp x29, x30, [sp, #-192]!
+    mov x29, sp
+    stp x23, x24, [sp, #16]
+    stp x25, x26, [sp, #32]
+    stp x27, x28, [sp, #48]
+    // [64]=der, [72]=dlen, [80]=info, [88]=now_sec, [96]=cert_end, [104]=tbs_val_ptr, [112]=tbs_val_end,
+    // [120]=outer_sigalg_ptr, [128]=outer_sigalg_len, [136]=after_sigalg,
+    // [144]=after_spki, [152]=spki_end, [160]=spki_after_alg, [168]=alg_end, [176]=s1, [184]=s2
+    str x0, [sp, #64]
+    str x1, [sp, #72]
+    str x2, [sp, #80]
+    str x3, [sp, #88]
+    mov x0, x2
+    mov w1, #0
+    mov x2, #256
+    bl pe_memset
+    ldr x28, [sp, #80]              // info
+    mov x9, #-1
+    str x9, [x28, #136]             // pathlen = -1
+    ldr x9, [sp, #64]
+    str x9, [x28, #144]
+    ldr x10, [sp, #72]
+    str x10, [x28, #152]
+
+    // 1. Outer Certificate SEQUENCE (0x30), exact length
+    mov x0, x9
+    add x1, x9, x10
+    str x1, [sp, #96]
     bl tls_der_tlv
     cmp x0, #0x30
-    b.ne .Lplc_fail
-    // 2. tbsCertificate SEQUENCE
+    b.ne .Lpx_fail
+    ldr x9, [sp, #96]
+    cmp x3, x9
+    b.ne .Lpx_fail
+    mov x23, x1                     // inside Certificate
+    mov x24, x3                     // cert_end
+
+    // 2. tbsCertificate SEQUENCE (0x30)
+    str x23, [x28, #0]              // tbs_ptr
+    mov x0, x23
+    mov x1, x24
+    bl tls_der_tlv
+    cmp x0, #0x30
+    b.ne .Lpx_fail
+    sub x9, x3, x23
+    str x9, [x28, #8]               // tbs_len
+    str x1, [sp, #104]              // tbs_val_ptr
+    str x3, [sp, #112]              // tbs_val_end
+
+    // 3. Outer signatureAlgorithm SEQUENCE (0x30)
+    mov x23, x3
+    str x23, [sp, #120]             // outer_sigalg_ptr
+    mov x0, x23
+    mov x1, x24
+    bl tls_der_tlv
+    cmp x0, #0x30
+    b.ne .Lpx_fail
+    sub x9, x3, x23
+    str x9, [sp, #128]              // outer_sigalg_len
+    str x3, [sp, #136]              // after_sigalg
+    // Parse sigAlg OID (0x06)
     mov x0, x1
     add x1, x1, x2
     bl tls_der_tlv
-    cmp x0, #0x30
-    b.ne .Lplc_fail
-    mov x23, x1                     // tbs_cur
-    add x24, x1, x2                 // tbs_end
-    str x24, [sp, #136]
+    cmp x0, #0x06
+    b.ne .Lpx_fail
+    cmp x2, #3
+    b.ne 11f
+    mov x0, x1
+    adr x1, .Loid_ed25519_3
+    mov x2, #3
+    bl pe_ct_memcmp
+    cbnz x0, 12f
+    mov x9, #1
+    str x9, [x28, #88]              // sig_alg = 1 (Ed25519)
+    b 12f
+11: cmp x2, #8
+    b.ne 12f
+    mov x0, x1
+    adr x1, .Loid_ecdsa_sha256_8
+    mov x2, #8
+    bl pe_ct_memcmp
+    cbnz x0, 12f
+    mov x9, #2
+    str x9, [x28, #88]              // sig_alg = 2 (ECDSA-SHA256)
+12: // 4. signatureValue BIT STRING (0x03)
+    ldr x0, [sp, #136]
+    mov x1, x24
+    bl tls_der_tlv
+    cmp x0, #0x03
+    b.ne .Lpx_fail
+    cmp x3, x24
+    b.ne .Lpx_fail
+    cmp x2, #1
+    b.lo .Lpx_fail
+    ldrb w9, [x1, #0]
+    cbnz w9, .Lpx_fail
+    add x9, x1, #1
+    str x9, [x28, #96]              // sig_ptr
+    sub x9, x2, #1
+    str x9, [x28, #104]             // sig_len
 
-    // Optional [0] version
+    // 5. Inside tbsCertificate
+    ldr x23, [sp, #104]             // tbs_cur
+    ldr x24, [sp, #112]             // tbs_end
     mov x0, x23
     mov x1, x24
     bl tls_der_tlv
     cmp x0, #0
-    b.lt .Lplc_fail
+    b.lt .Lpx_fail
     cmp x0, #0xA0
-    b.ne 1f
+    b.ne 21f
     mov x23, x3
     mov x0, x23
     mov x1, x24
     bl tls_der_tlv
-1:  // serialNumber (0x02)
-    cmp x0, #0x02
-    b.ne .Lplc_fail
-    // signature (0x30)
-    mov x0, x3
+21: cmp x0, #0x02                   // serialNumber
+    b.ne .Lpx_fail
+    // tbs.signature SEQUENCE (0x30) — must match outer signatureAlgorithm TLV!
+    mov x23, x3
+    mov x0, x23
     mov x1, x24
     bl tls_der_tlv
     cmp x0, #0x30
-    b.ne .Lplc_fail
-    // issuer (0x30)
-    mov x0, x3
+    b.ne .Lpx_fail
+    mov x25, x3                     // next after tbs.signature
+    sub x9, x3, x23
+    ldr x10, [sp, #128]
+    cmp x9, x10
+    b.ne .Lpx_fail
+    mov x0, x23
+    ldr x1, [sp, #120]
+    mov x2, x9
+    bl pe_ct_memcmp
+    cbnz x0, .Lpx_fail
+
+    // issuer SEQUENCE (0x30)
+    mov x23, x25
+    str x23, [x28, #16]
+    mov x0, x23
     mov x1, x24
     bl tls_der_tlv
     cmp x0, #0x30
-    b.ne .Lplc_fail
-    // validity (0x30)
-    mov x0, x3
+    b.ne .Lpx_fail
+    sub x9, x3, x23
+    str x9, [x28, #24]
+
+    // validity SEQUENCE (0x30)
+    mov x23, x3
+    mov x0, x23
     mov x1, x24
     bl tls_der_tlv
     cmp x0, #0x30
-    b.ne .Lplc_fail
-    // subject (0x30) -> save [subj_ptr, subj_end)
-    mov x0, x3
+    b.ne .Lpx_fail
+    mov x25, x3                     // next after validity
+    add x26, x1, x2                 // val_end
+    mov x0, x1
+    mov x1, x26
+    bl tls_der_tlv                  // notBefore
+    cmp x0, #0
+    b.lt .Lpx_fail
+    mov x27, x3                     // ptr to notAfter
+    bl tls_parse_asn1_time
+    cmp x1, #0
+    b.lt .Lpx_fail
+    str x0, [x28, #64]              // not_before
+    mov x0, x27
+    mov x1, x26
+    bl tls_der_tlv                  // notAfter
+    cmp x0, #0
+    b.lt .Lpx_fail
+    cmp x3, x26
+    b.ne .Lpx_fail
+    bl tls_parse_asn1_time
+    cmp x1, #0
+    b.lt .Lpx_fail
+    str x0, [x28, #72]              // not_after
+    // Enforce notBefore <= now <= notAfter
+    ldr x9, [sp, #88]               // now_sec
+    ldr x10, [x28, #64]
+    cmp x9, x10
+    b.lt .Lpx_expired
+    ldr x10, [x28, #72]
+    cmp x9, x10
+    b.gt .Lpx_expired
+
+    // subject SEQUENCE (0x30)
+    mov x23, x25
+    str x23, [x28, #32]
+    mov x0, x23
     mov x1, x24
     bl tls_der_tlv
     cmp x0, #0x30
-    b.ne .Lplc_fail
-    str x1, [sp, #88]
+    b.ne .Lpx_fail
+    sub x9, x3, x23
+    str x9, [x28, #40]
+    str x1, [x28, #48]
     add x9, x1, x2
-    str x9, [sp, #96]
-    // subjectPublicKeyInfo (0x30)
+    str x9, [x28, #56]
+
+    // subjectPublicKeyInfo SEQUENCE (0x30)
     mov x0, x3
     mov x1, x24
     bl tls_der_tlv
     cmp x0, #0x30
-    b.ne .Lplc_fail
-    str x3, [sp, #128]              // tbs_cur after SPKI
+    b.ne .Lpx_fail
+    str x3, [sp, #144]              // after_spki
     mov x25, x1                     // spki_val
     add x26, x1, x2                 // spki_end
-
-    // Inside SPKI: algorithm SEQUENCE (0x30)
+    str x26, [sp, #152]
     mov x0, x25
     mov x1, x26
     bl tls_der_tlv
     cmp x0, #0x30
-    b.ne .Lplc_fail
-    mov x27, x3                     // spki_after_alg
-    mov x28, x1
-    add x25, x1, x2                 // alg_end
-    // alg_oid (0x06)
-    mov x0, x28
-    mov x1, x25
+    b.ne .Lpx_fail
+    str x3, [sp, #160]              // spki_after_alg
+    add x27, x1, x2                 // alg_end
+    str x27, [sp, #168]
+    mov x0, x1
+    mov x1, x27
     bl tls_der_tlv
     cmp x0, #0x06
-    b.ne .Lplc_fail
-    // Check Ed25519 OID (3B: 2B 65 70)
+    b.ne .Lpx_fail
     cmp x2, #3
-    b.ne .Lplc_chk_ec
-    mov x28, x1
-    mov x0, x28
+    b.ne .Lpx_chk_ec
+    mov x0, x1
     adr x1, .Loid_ed25519_3
     mov x2, #3
     bl pe_ct_memcmp
-    cbnz x0, .Lplc_fail
-    // Read subjectPublicKey BIT STRING (0x03), len=33, pad=0
-    mov x0, x27
-    mov x1, x26
+    cbnz x0, .Lpx_spki_done
+    ldr x0, [sp, #160]
+    ldr x1, [sp, #152]
     bl tls_der_tlv
     cmp x0, #0x03
-    b.ne .Lplc_fail
+    b.ne .Lpx_fail
     cmp x2, #33
-    b.ne .Lplc_fail
+    b.ne .Lpx_fail
     ldrb w9, [x1, #0]
-    cbnz w9, .Lplc_fail
-    ldr x0, [sp, #80]
+    cbnz w9, .Lpx_fail
+    add x0, x28, #160
     add x1, x1, #1
     mov x2, #32
     bl pe_memcpy
     mov x9, #1
-    str x9, [sp, #120]              // key_type = 1 (Ed25519)
-    b .Lplc_spki_ok
+    str x9, [x28, #80]
+    b .Lpx_spki_done
 
-.Lplc_chk_ec:
-    // Check id-ecPublicKey OID (7B) + prime256v1 param OID (8B)
+.Lpx_chk_ec:
     cmp x2, #7
-    b.ne .Lplc_fail
-    mov x28, x3                     // alg_next (param OID ptr)
+    b.ne .Lpx_spki_done
+    mov x25, x3                     // alg_next (param OID)
     mov x0, x1
     adr x1, .Loid_ecpubkey_7
     mov x2, #7
     bl pe_ct_memcmp
-    cbnz x0, .Lplc_fail
-    mov x0, x28
-    mov x1, x25
+    cbnz x0, .Lpx_spki_done
+    mov x0, x25
+    ldr x1, [sp, #168]
     bl tls_der_tlv
     cmp x0, #0x06
-    b.ne .Lplc_fail
+    b.ne .Lpx_spki_done
     cmp x2, #8
-    b.ne .Lplc_fail
+    b.ne .Lpx_spki_done
     mov x0, x1
     adr x1, .Loid_p256_8
     mov x2, #8
     bl pe_ct_memcmp
-    cbnz x0, .Lplc_fail
-    // Read subjectPublicKey BIT STRING (0x03), len=66, pad=0, uncompressed 0x04
-    mov x0, x27
-    mov x1, x26
+    cbnz x0, .Lpx_spki_done
+    ldr x0, [sp, #160]
+    ldr x1, [sp, #152]
     bl tls_der_tlv
     cmp x0, #0x03
-    b.ne .Lplc_fail
+    b.ne .Lpx_fail
     cmp x2, #66
-    b.ne .Lplc_fail
+    b.ne .Lpx_fail
     ldrb w9, [x1, #0]
-    cbnz w9, .Lplc_fail
+    cbnz w9, .Lpx_fail
     ldrb w9, [x1, #1]
     cmp w9, #4
-    b.ne .Lplc_fail
-    ldr x0, [sp, #80]
+    b.ne .Lpx_fail
+    add x0, x28, #160
     add x1, x1, #1
     mov x2, #65
     bl pe_memcpy
     mov x9, #2
-    str x9, [sp, #120]              // key_type = 2 (P-256)
+    str x9, [x28, #80]
 
-.Lplc_spki_ok:
-    // If hlen == 0 (empty or IP literal), hostname check is not applicable -> done!
-    ldr x9, [sp, #72]
-    cbz x9, .Lplc_ok
-
+.Lpx_spki_done:
     // Scan remaining TBS fields for [3] extensions (0xA3)
-    ldr x23, [sp, #128]
-    ldr x24, [sp, #136]
-.Lplc_ext_scan:
+    ldr x23, [sp, #144]
+    ldr x24, [sp, #112]
+.Lpx_ext_scan:
     cmp x23, x24
-    b.hs .Lplc_chk_host
+    b.hs .Lpx_ok
     mov x0, x23
     mov x1, x24
     bl tls_der_tlv
     cmp x0, #0
-    b.lt .Lplc_chk_host
+    b.lt .Lpx_fail
     mov x23, x3
     cmp x0, #0xA3
-    b.ne .Lplc_ext_scan
-    // Enter [3] -> Extensions SEQUENCE (0x30)
+    b.ne .Lpx_ext_scan
     mov x0, x1
     add x1, x1, x2
     bl tls_der_tlv
     cmp x0, #0x30
-    b.ne .Lplc_chk_host
-    mov x25, x1                     // exts_cur
-    add x26, x1, x2                 // exts_end
-.Lplc_ext_lp:
-    cmp x25, x26
-    b.hs .Lplc_chk_host
+    b.ne .Lpx_fail
+    mov x23, x1                     // exts_cur
+    add x24, x1, x2                 // exts_end
+.Lpx_ext_lp:
+    cmp x23, x24
+    b.hs .Lpx_ok
+    mov x0, x23
+    mov x1, x24
+    bl tls_der_tlv
+    cmp x0, #0x30
+    b.ne .Lpx_fail
+    mov x23, x3
+    mov x25, x1                     // ext_cur
+    add x26, x1, x2                 // ext_end
     mov x0, x25
     mov x1, x26
     bl tls_der_tlv
-    cmp x0, #0x30
-    b.ne .Lplc_chk_host
-    mov x25, x3
-    mov x27, x1                     // ext_cur
-    add x28, x1, x2                 // ext_end
-    // extnID (0x06)
-    mov x0, x27
-    mov x1, x28
-    bl tls_der_tlv
     cmp x0, #0x06
-    b.ne .Lplc_ext_lp
+    b.ne .Lpx_ext_lp
     cmp x2, #3
-    b.ne .Lplc_ext_lp
-    mov x27, x3
-    mov x0, x1
+    b.ne .Lpx_ext_lp
+    mov x25, x3                     // after extnID
+    mov x27, x1                     // oid_ptr
+    mov x0, x27
     adr x1, .Loid_san_3
     mov x2, #3
     bl pe_ct_memcmp
-    cbnz x0, .Lplc_ext_lp
-    // Found SAN! Optional BOOLEAN critical (0x01), then OCTET STRING (0x04)
-    mov x0, x27
-    mov x1, x28
+    cbnz x0, .Lpx_chk_bc
+    mov x0, x25
+    mov x1, x26
     bl tls_der_tlv
     cmp x0, #0x01
-    b.ne 2f
+    b.ne 31f
     mov x0, x3
-    mov x1, x28
+    mov x1, x26
     bl tls_der_tlv
-2:  cmp x0, #0x04
-    b.ne .Lplc_chk_host
-    str x1, [sp, #104]              // san_ptr
+31: cmp x0, #0x04
+    b.ne .Lpx_fail
+    str x1, [x28, #112]
     add x9, x1, x2
-    str x9, [sp, #112]              // san_end
+    str x9, [x28, #120]
+    b .Lpx_ext_lp
 
-.Lplc_chk_host:
-    ldr x25, [sp, #104]             // san_ptr
-    cbz x25, .Lplc_chk_cn
-    ldr x26, [sp, #112]
+.Lpx_chk_bc:
+    mov x0, x27
+    adr x1, .Loid_bc_3
+    mov x2, #3
+    bl pe_ct_memcmp
+    cbnz x0, .Lpx_ext_lp
+    mov x0, x25
+    mov x1, x26
+    bl tls_der_tlv
+    cmp x0, #0x01
+    b.ne 32f
+    mov x0, x3
+    mov x1, x26
+    bl tls_der_tlv
+32: cmp x0, #0x04
+    b.ne .Lpx_fail
+    mov x0, x1
+    add x1, x1, x2
+    bl tls_der_tlv
+    cmp x0, #0x30
+    b.ne .Lpx_fail
+    add x26, x1, x2                 // bc_end
+    cmp x1, x26
+    b.hs .Lpx_ext_lp
+    mov x0, x1
+    mov x1, x26
+    bl tls_der_tlv
+    cmp x0, #0x01
+    b.ne .Lpx_ext_lp
+    cmp x2, #1
+    b.ne .Lpx_fail
+    ldrb w9, [x1, #0]
+    cbz w9, .Lpx_ext_lp
+    mov x9, #1
+    str x9, [x28, #128]             // is_ca = 1
+    cmp x3, x26
+    b.hs .Lpx_ext_lp
+    mov x0, x3
+    mov x1, x26
+    bl tls_der_tlv
+    cmp x0, #0x02
+    b.ne .Lpx_ext_lp
+    cbz x2, .Lpx_fail
+    cmp x2, #4
+    b.hi .Lpx_fail
+    ldrb w9, [x1, #0]
+    tbnz w9, #7, .Lpx_fail          // reject negative pathLenConstraint
+    mov x9, #0
+    mov x10, #0
+33: cmp x10, x2
+    b.hs 34f
+    ldrb w11, [x1, x10]
+    orr x9, x11, x9, lsl #8
+    add x10, x10, #1
+    b 33b
+34: str x9, [x28, #136]
+    b .Lpx_ext_lp
+
+.Lpx_ok:
+    mov x0, #0
+    b .Lpx_ret
+.Lpx_expired:
+    mov x0, #-2
+    b .Lpx_ret
+.Lpx_fail:
+    mov x0, #-1
+.Lpx_ret:
+    ldp x27, x28, [sp, #48]
+    ldp x25, x26, [sp, #32]
+    ldp x23, x24, [sp, #16]
+    ldp x29, x30, [sp], #192
+    ret
+
+// tls_check_leaf_identity(x0=leaf_info, x1=host, x2=sni_len, x3=target_ip, x4=target_ip_len) -> x0=1 ok, 0 fail
+tls_check_leaf_identity:
+    stp x29, x30, [sp, #-112]!
+    mov x29, sp
+    stp x23, x24, [sp, #16]
+    stp x25, x26, [sp, #32]
+    stp x27, x28, [sp, #48]
+    // [64]=info, [72]=host, [80]=sni_len, [88]=target_ip, [96]=target_ip_len
+    str x0, [sp, #64]
+    str x1, [sp, #72]
+    str x2, [sp, #80]
+    str x3, [sp, #88]
+    str x4, [sp, #96]
+
+    cbnz x4, .Lcli_ip
+    cbz x2, .Lcli_ok
+
+    // DNS hostname check: SAN dNSName (0x82) first, CN fallback only if no dNSName
+    ldr x9, [sp, #64]
+    ldr x25, [x9, #112]             // san_ptr
+    cbz x25, .Lcli_cn
+    ldr x26, [x9, #120]
     mov x0, x25
     mov x1, x26
     bl tls_der_tlv
     cmp x0, #0x30
-    b.ne .Lplc_chk_cn
-    mov x25, x1                     // gn_cur
-    add x26, x1, x2                 // gn_end
+    b.ne .Lcli_cn
+    mov x25, x1
+    add x26, x1, x2
     mov x27, #0                     // has_dns_san
-.Lplc_san_lp:
+.Lcli_dns_lp:
     cmp x25, x26
-    b.hs .Lplc_san_done
+    b.hs .Lcli_dns_done
     mov x0, x25
     mov x1, x26
     bl tls_der_tlv
     cmp x0, #0
-    b.lt .Lplc_san_done
+    b.lt .Lcli_dns_done
     mov x25, x3
-    cmp x0, #0x82                   // dNSName
-    b.ne .Lplc_san_lp
+    cmp x0, #0x82
+    b.ne .Lcli_dns_lp
     mov x27, #1
     mov x0, x1
     mov x1, x2
-    ldr x2, [sp, #64]
-    ldr x3, [sp, #72]
+    ldr x2, [sp, #72]
+    ldr x3, [sp, #80]
     bl tls_dns_match
-    cbnz x0, .Lplc_ok
-    b .Lplc_san_lp
-.Lplc_san_done:
-    cbnz x27, .Lplc_fail            // SAN had dNSName entries and none matched -> fail!
+    cbnz x0, .Lcli_ok
+    b .Lcli_dns_lp
+.Lcli_dns_done:
+    cbnz x27, .Lcli_fail
 
-.Lplc_chk_cn:
-    // Fallback to Subject CN (OID 2.5.4.3 = 55 04 03)
-    ldr x23, [sp, #88]              // subj_cur
-    ldr x24, [sp, #96]              // subj_end
-.Lplc_rdn_lp:
+.Lcli_cn:
+    ldr x9, [sp, #64]
+    ldr x23, [x9, #48]
+    ldr x24, [x9, #56]
+.Lcli_rdn_lp:
     cmp x23, x24
-    b.hs .Lplc_fail
+    b.hs .Lcli_fail
     mov x0, x23
     mov x1, x24
     bl tls_der_tlv
-    cmp x0, #0x31                   // SET
-    b.ne .Lplc_fail
+    cmp x0, #0x31
+    b.ne .Lcli_fail
     mov x23, x3
     mov x25, x1
     add x26, x1, x2
-.Lplc_atv_lp:
+.Lcli_atv_lp:
     cmp x25, x26
-    b.hs .Lplc_rdn_lp
+    b.hs .Lcli_rdn_lp
     mov x0, x25
     mov x1, x26
     bl tls_der_tlv
-    cmp x0, #0x30                   // SEQUENCE
-    b.ne .Lplc_rdn_lp
+    cmp x0, #0x30
+    b.ne .Lcli_rdn_lp
     mov x25, x3
     mov x27, x1
     add x28, x1, x2
@@ -2379,38 +2816,806 @@ tls_parse_verify_leaf_cert:
     mov x1, x28
     bl tls_der_tlv
     cmp x0, #0x06
-    b.ne .Lplc_atv_lp
+    b.ne .Lcli_atv_lp
     cmp x2, #3
-    b.ne .Lplc_atv_lp
+    b.ne .Lcli_atv_lp
     mov x27, x3
     mov x0, x1
     adr x1, .Loid_cn_3
     mov x2, #3
     bl pe_ct_memcmp
-    cbnz x0, .Lplc_atv_lp
+    cbnz x0, .Lcli_atv_lp
     mov x0, x27
     mov x1, x28
     bl tls_der_tlv
     cmp x0, #0
-    b.lt .Lplc_atv_lp
+    b.lt .Lcli_atv_lp
     mov x0, x1
     mov x1, x2
-    ldr x2, [sp, #64]
-    ldr x3, [sp, #72]
+    ldr x2, [sp, #72]
+    ldr x3, [sp, #80]
     bl tls_dns_match
-    cbnz x0, .Lplc_ok
-    b .Lplc_atv_lp
+    cbnz x0, .Lcli_ok
+    b .Lcli_atv_lp
 
-.Lplc_ok:
-    ldr x0, [sp, #120]
-    b .Lplc_ret
-.Lplc_fail:
-    mov x0, #-1
-.Lplc_ret:
+.Lcli_ip:
+    // IP literal check (RFC 6125/9525): MUST match iPAddress SAN (0x87) of exact length 4 or 16!
+    ldr x9, [sp, #64]
+    ldr x25, [x9, #112]
+    cbz x25, .Lcli_fail
+    ldr x26, [x9, #120]
+    mov x0, x25
+    mov x1, x26
+    bl tls_der_tlv
+    cmp x0, #0x30
+    b.ne .Lcli_fail
+    mov x25, x1
+    add x26, x1, x2
+.Lcli_ip_lp:
+    cmp x25, x26
+    b.hs .Lcli_fail
+    mov x0, x25
+    mov x1, x26
+    bl tls_der_tlv
+    cmp x0, #0
+    b.lt .Lcli_fail
+    mov x25, x3
+    cmp x0, #0x87
+    b.ne .Lcli_ip_lp
+    ldr x9, [sp, #96]               // target_ip_len
+    cmp x2, x9
+    b.ne .Lcli_ip_lp
+    mov x0, x1
+    ldr x1, [sp, #88]               // target_ip
+    mov x2, x9
+    bl pe_ct_memcmp
+    cbz x0, .Lcli_ok
+    b .Lcli_ip_lp
+
+.Lcli_ok:
+    mov x0, #1
+    b .Lcli_ret
+.Lcli_fail:
+    mov x0, #0
+.Lcli_ret:
+    ldp x27, x28, [sp, #48]
+    ldp x25, x26, [sp, #32]
+    ldp x23, x24, [sp, #16]
+    ldp x29, x30, [sp], #112
+    ret
+
+// tls_verify_cert_sig(x0=child_info, x1=issuer_info) -> x0=1 ok, 0 fail
+tls_verify_cert_sig:
+    stp x29, x30, [sp, #-32]!
+    mov x29, sp
+    stp x23, x24, [sp, #16]
+    mov x23, x0                     // child
+    mov x24, x1                     // issuer
+    ldr x9, [x24, #128]             // issuer.is_ca
+    cmp x9, #1
+    b.ne 8f
+    ldr x2, [x23, #24]              // child.issuer_len
+    cbz x2, 8f
+    ldr x9, [x24, #40]              // issuer.subj_len
+    cmp x2, x9
+    b.ne 8f
+    ldr x0, [x23, #16]
+    ldr x1, [x24, #32]
+    bl pe_ct_memcmp
+    cbnz x0, 8f
+    ldr x9, [x24, #80]              // issuer.key_type
+    cmp x9, #1
+    b.eq 1f
+    cmp x9, #2
+    b.eq 2f
+    b 8f
+1:  ldr x9, [x23, #88]              // child.sig_alg == Ed25519
+    cmp x9, #1
+    b.ne 8f
+    ldr x9, [x23, #104]
+    cmp x9, #64
+    b.ne 8f
+    add x0, x24, #160
+    ldr x1, [x23, #0]
+    ldr x2, [x23, #8]
+    ldr x3, [x23, #96]
+    bl pe_ed25519_verify_raw
+    b 9f
+2:  ldr x9, [x23, #88]              // child.sig_alg == ECDSA-SHA256
+    cmp x9, #2
+    b.ne 8f
+    ldr x4, [x23, #104]
+    cmp x4, #8
+    b.lo 8f
+    cmp x4, #80
+    b.hi 8f
+    add x0, x24, #160
+    ldr x1, [x23, #0]
+    ldr x2, [x23, #8]
+    ldr x3, [x23, #96]
+    bl pe_ecdsa_p256_verify_der
+    b 9f
+8:  mov x0, #0
+9:  ldp x23, x24, [sp, #16]
+    ldp x29, x30, [sp], #32
+    ret
+
+// tls_open_ro(x0=path) -> x0=fd (<0 on err)
+tls_open_ro:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    cmp x22, #3
+    b.hs 8f
+    cbnz x22, 1f
+    mov x1, x0
+    mov x0, #-100                   // AT_FDCWD
+    mov x2, #0                      // O_RDONLY
+    mov x3, #0
+    mov x8, #56                     // Linux openat
+    svc #0
+    b 9f
+1:  mov x1, #0                      // O_RDONLY
+    mov x2, #0
+    mov x16, #5                     // Darwin/FreeBSD open
+    bl pe_syscall6
+    b 9f
+8:  mov x0, #-1
+9:  ldp x29, x30, [sp], #16
+    ret
+
+// tls_getenv(x0=key_eq, x1=klen, x2=out_buf, x3=out_cap) -> x0=val_len (0 if not found)
+tls_getenv:
+    stp x29, x30, [sp, #-144]!
+    mov x29, sp
+    stp x23, x24, [sp, #16]
+    stp x25, x26, [sp, #32]
+    stp x27, x28, [sp, #48]
+    // [64]=key_eq, [72]=klen, [80]=out_buf, [88]=out_cap, [96]=res_len,
+    // [104..119]=mib[4], [120]=sz, [128]=fd
+    str x0, [sp, #64]
+    str x1, [sp, #72]
+    str x2, [sp, #80]
+    str x3, [sp, #88]
+    str xzr, [sp, #96]
+    mov x25, #0                     // buf
+    mov x28, #0                     // alloc_sz
+    cmp x22, #3
+    b.hs .Lge_ret
+    cbnz x22, .Lge_bsd
+
+    // Linux: openat(AT_FDCWD, "/proc/self/environ", O_RDONLY)
+    adr x0, .Lstr_proc_environ
+    bl tls_open_ro
+    cmp x0, #0
+    b.lt .Lge_ret
+    str x0, [sp, #128]
+    mov x28, #0x20000               // 131072
+    mov x0, #0
+    mov x1, x28
+    mov x2, #3
+    mov x3, #0x22
+    mov x4, #-1
+    mov x5, #0
+    mov x8, #222                    // Linux mmap
+    svc #0
+    cmn x0, #4095
+    b.hs .Lge_lin_cf
+    cbz x0, .Lge_lin_cf
+    mov x25, x0
+    mov x27, #0                     // total_read
+.Lge_lin_rd:
+    sub x2, x28, x27
+    cbz x2, .Lge_lin_done
+    ldr x0, [sp, #128]
+    add x1, x25, x27
+    mov x8, #63                     // Linux read
+    svc #0
+    cmn x0, #4
+    b.eq .Lge_lin_rd
+    cmp x0, #0
+    b.le .Lge_lin_done
+    add x27, x27, x0
+    b .Lge_lin_rd
+.Lge_lin_done:
+    ldr x0, [sp, #128]
+    mov x8, #57                     // Linux close
+    svc #0
+    cbz x27, .Lge_unmap
+    mov x26, x25                    // p
+    add x27, x25, x27               // end
+    b .Lge_scan
+.Lge_lin_cf:
+    ldr x0, [sp, #128]
+    mov x8, #57
+    svc #0
+    b .Lge_ret
+
+.Lge_bsd:
+    mov x16, #20                    // Darwin/FreeBSD getpid
+    bl pe_syscall6
+    cmp x0, #0
+    b.le .Lge_ret
+    mov w9, w0
+    mov w10, #1                     // CTL_KERN
+    str w10, [sp, #104]
+    cmp x22, #2
+    b.eq .Lge_fbsd
+    mov w10, #49                    // Darwin KERN_PROCARGS2
+    str w10, [sp, #108]
+    str w9, [sp, #112]
+    b .Lge_qsz
+.Lge_fbsd:
+    mov w10, #14                    // FreeBSD KERN_PROC
+    str w10, [sp, #108]
+    mov w10, #35                    // FreeBSD KERN_PROC_ENV
+    str w10, [sp, #112]
+    str w9, [sp, #116]
+.Lge_qsz:
+    str xzr, [sp, #120]
+    add x0, sp, #104
+    mov x1, #3
+    mov x9, #4
+    cmp x22, #2
+    csel x1, x9, x1, eq
+    mov x2, #0
+    add x3, sp, #120
+    mov x4, #0
+    mov x5, #0
+    mov x16, #202                   // __sysctl
+    bl pe_syscall6
+    cmp x0, #0
+    b.lt .Lge_ret
+    ldr x28, [sp, #120]
+    cbz x28, .Lge_ret
+    add x28, x28, #4096
+    mov x9, #16383
+    add x28, x28, x9
+    bic x28, x28, x9
+    mov x9, #0x200000
+    cmp x28, x9
+    b.hi .Lge_ret
+    mov x0, #0
+    mov x1, x28
+    mov x2, #3
+    mov x3, #0x1002
+    mov x4, #-1
+    mov x5, #0
+    mov x16, #197
+    mov x9, #477
+    cmp x22, #2
+    csel x16, x9, x16, eq
+    bl pe_syscall6
+    cmp x0, #0
+    b.le .Lge_ret
+    mov x25, x0
+    str x28, [sp, #120]
+    add x0, sp, #104
+    mov x1, #3
+    mov x9, #4
+    cmp x22, #2
+    csel x1, x9, x1, eq
+    mov x2, x25
+    add x3, sp, #120
+    mov x4, #0
+    mov x5, #0
+    mov x16, #202
+    bl pe_syscall6
+    cmp x0, #0
+    b.lt .Lge_unmap
+    ldr x9, [sp, #120]
+    cbz x9, .Lge_unmap
+    cmp x9, x28
+    csel x9, x28, x9, hi
+    add x27, x25, x9
+    cmp x22, #2
+    b.ne .Lge_darwin_skip
+    mov x26, x25
+    b .Lge_scan
+.Lge_darwin_skip:
+    sub x9, x27, x25
+    cmp x9, #8
+    b.lo .Lge_unmap
+    ldrsw x10, [x25]
+    cmp x10, #0
+    b.lt .Lge_unmap
+    add x26, x25, #4
+3:  cmp x26, x27
+    b.hs .Lge_unmap
+    ldrb w9, [x26]
+    cbz w9, 4f
+    add x26, x26, #1
+    b 3b
+4:  cmp x26, x27
+    b.hs .Lge_unmap
+    ldrb w9, [x26]
+    cbnz w9, 5f
+    add x26, x26, #1
+    b 4b
+5:  cbz x10, .Lge_scan
+6:  cmp x26, x27
+    b.hs .Lge_unmap
+    ldrb w9, [x26], #1
+    cbnz w9, 6b
+    sub x10, x10, #1
+    b 5b
+
+.Lge_scan:
+    cmp x26, x27
+    b.hs .Lge_unmap
+    ldrb w9, [x26]
+    cbnz w9, 7f
+    add x26, x26, #1
+    b .Lge_scan
+7:  sub x9, x27, x26
+    ldr x23, [sp, #72]              // klen
+    cmp x9, x23
+    b.lo .Lge_skip
+    mov x0, x26
+    ldr x1, [sp, #64]               // key_eq
+    mov x2, x23
+    bl pe_ct_memcmp
+    cbnz x0, .Lge_skip
+    add x26, x26, x23               // val_start
+    mov x24, x26
+8:  cmp x24, x27
+    b.hs 81f
+    ldrb w9, [x24]
+    cbz w9, 81f
+    add x24, x24, #1
+    b 8b
+81: sub x24, x24, x26               // val_len
+    cbz x24, .Lge_unmap
+    ldr x9, [sp, #88]
+    sub x9, x9, #1
+    cmp x24, x9
+    b.hi .Lge_unmap
+    str x24, [sp, #96]
+    ldr x0, [sp, #80]
+    mov x1, x26
+    mov x2, x24
+    bl pe_memcpy
+    ldr x0, [sp, #80]
+    strb wzr, [x0, x24]
+    b .Lge_unmap
+.Lge_skip:
+    cmp x26, x27
+    b.hs .Lge_unmap
+    ldrb w9, [x26], #1
+    cbnz w9, .Lge_skip
+    b .Lge_scan
+
+.Lge_unmap:
+    cbz x25, .Lge_ret
+    mov x0, x25
+    mov x1, x28
+    mov x8, #215                    // Linux munmap
+    mov x16, #73                    // Darwin/FreeBSD munmap
+    bl pe_syscall6
+.Lge_ret:
+    ldr x0, [sp, #96]
     ldp x27, x28, [sp, #48]
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
     ldp x29, x30, [sp], #144
+    ret
+
+// tls_find_pem_cert(x0=cur_ptr) -> x0=ptr to "-----BEGIN CERTIFICATE-----" or 0
+tls_find_pem_cert:
+    cbz x0, 8f
+    adr x1, .Lstr_pem_begin_cert
+1:  ldrb w2, [x0]
+    cbz w2, 8f
+    cmp w2, #'-'
+    b.ne 3f
+    mov x3, #0
+2:  cmp x3, #27
+    b.hs 7f
+    ldrb w4, [x0, x3]
+    cbz w4, 8f
+    ldrb w5, [x1, x3]
+    cmp w4, w5
+    b.ne 3f
+    add x3, x3, #1
+    b 2b
+3:  add x0, x0, #1
+    b 1b
+7:  ret
+8:  mov x0, #0
+    ret
+
+// tls_verify_cert_chain(x0=msg_body, x1=msg_len, x2=is_tls13, x3=host, x4=sni_len,
+//                       x5=out_pub65, x6=target_ip, x7=target_ip_len)
+//   -> x0=1 (Ed25519), 2 (P-256), or negative error (-6/-8/-12/-13/-14)
+tls_verify_cert_chain:
+    sub sp, sp, #1360
+    stp x29, x30, [sp, #0]
+    mov x29, sp
+    stp x23, x24, [sp, #16]
+    stp x25, x26, [sp, #32]
+    stp x27, x28, [sp, #48]
+    // [64..191]:    certs[8]{ptr,len} (128B)
+    // [192..447]:   cur_info (256B)
+    // [448..703]:   next_info / ca_info (256B)
+    // [704..1215]:  ca_path[512]
+    // [1216]: msg_body, [1224]: msg_len, [1232]: is_tls13, [1240]: host, [1248]: sni_len,
+    // [1256]: out_pub65, [1264]: target_ip, [1272]: target_ip_len, [1280]: now_sec,
+    // [1288]: cert_count, [1296]: leaf_key_type, [1304]: chain_idx, [1312]: ca_fd,
+    // [1320]: ca_buf, [1328]: pem_cur, [1336]: ca_der_len, [1344]: trusted
+    str x0, [sp, #1216]
+    str x1, [sp, #1224]
+    str x2, [sp, #1232]
+    str x3, [sp, #1240]
+    str x4, [sp, #1248]
+    str x5, [sp, #1256]
+    str x6, [sp, #1264]
+    str x7, [sp, #1272]
+    str xzr, [sp, #1320]
+    str xzr, [sp, #1344]
+
+    // 1. Current UTC Unix epoch seconds (fail closed if clock unavailable)
+    bl pe_realtime_ms
+    cmp x0, #0
+    b.le .Lvcc_bad_cert
+    mov x9, #1000
+    udiv x0, x0, x9
+    str x0, [sp, #1280]             // now_sec
+
+    // 2. Extract all DER certs from Certificate message (1..8)
+    ldr x23, [sp, #1216]            // msg
+    ldr x24, [sp, #1224]            // msg_len
+    mov x25, #0                     // cert_count
+    ldr x9, [sp, #1232]             // is_tls13
+    cbz x9, .Lvcc_leg_list
+    cmp x24, #8
+    b.lo .Lvcc_dec_err
+    ldrb w9, [x23, #0]
+    cbnz w9, .Lvcc_ill_err          // ctx_len must be 0
+    ldrb w10, [x23, #1]
+    ldrb w11, [x23, #2]
+    ldrb w12, [x23, #3]
+    orr w10, w11, w10, lsl #8
+    orr w10, w12, w10, lsl #8       // list_len
+    add x27, x10, #4                // end = 4 + list_len
+    cmp x27, x24
+    b.hi .Lvcc_dec_err
+    cmp x10, #5
+    b.lo .Lvcc_dec_err
+    mov x26, #4                     // pos
+.Lvcc_t13_lp:
+    cmp x26, x27
+    b.eq .Lvcc_list_done
+    add x9, x26, #3
+    cmp x9, x27
+    b.hi .Lvcc_dec_err
+    ldrb w10, [x23, x26]
+    add x9, x26, #1
+    ldrb w11, [x23, x9]
+    add x9, x26, #2
+    ldrb w12, [x23, x9]
+    orr w10, w11, w10, lsl #8
+    orr w10, w12, w10, lsl #8       // clen
+    add x26, x26, #3
+    cbz w10, .Lvcc_dec_err
+    add x9, x26, x10
+    add x9, x9, #2
+    cmp x9, x27
+    b.hi .Lvcc_dec_err
+    cmp x25, #8
+    b.hs .Lvcc_bad_cert
+    add x13, sp, #64
+    add x13, x13, x25, lsl #4
+    add x14, x23, x26
+    stp x14, x10, [x13]
+    add x25, x25, #1
+    add x26, x26, x10
+    ldrb w11, [x23, x26]
+    add x9, x26, #1
+    ldrb w12, [x23, x9]
+    orr w11, w12, w11, lsl #8       // ext_len
+    add x26, x26, #2
+    add x26, x26, x11
+    cmp x26, x27
+    b.hi .Lvcc_dec_err
+    b .Lvcc_t13_lp
+
+.Lvcc_leg_list:
+    cmp x24, #7
+    b.lo .Lvcc_dec_err
+    ldrb w10, [x23, #0]
+    ldrb w11, [x23, #1]
+    ldrb w12, [x23, #2]
+    orr w10, w11, w10, lsl #8
+    orr w10, w12, w10, lsl #8       // list_len
+    add x27, x10, #3
+    cmp x27, x24
+    b.hi .Lvcc_dec_err
+    cmp x10, #4
+    b.lo .Lvcc_dec_err
+    mov x26, #3
+.Lvcc_leg_lp:
+    cmp x26, x27
+    b.eq .Lvcc_list_done
+    add x9, x26, #3
+    cmp x9, x27
+    b.hi .Lvcc_dec_err
+    ldrb w10, [x23, x26]
+    add x9, x26, #1
+    ldrb w11, [x23, x9]
+    add x9, x26, #2
+    ldrb w12, [x23, x9]
+    orr w10, w11, w10, lsl #8
+    orr w10, w12, w10, lsl #8
+    add x26, x26, #3
+    cbz w10, .Lvcc_dec_err
+    add x9, x26, x10
+    cmp x9, x27
+    b.hi .Lvcc_dec_err
+    cmp x25, #8
+    b.hs .Lvcc_bad_cert
+    add x13, sp, #64
+    add x13, x13, x25, lsl #4
+    add x14, x23, x26
+    stp x14, x10, [x13]
+    add x25, x25, #1
+    add x26, x26, x10
+    b .Lvcc_leg_lp
+
+.Lvcc_list_done:
+    cbz x25, .Lvcc_dec_err
+    str x25, [sp, #1288]            // cert_count
+
+    // 3. Parse leaf cert[0] + validity + key_type + identity (DNS/IP SAN)
+    ldr x0, [sp, #64]
+    ldr x1, [sp, #72]
+    add x2, sp, #192                // cur_info
+    ldr x3, [sp, #1280]             // now_sec
+    bl tls_parse_x509
+    cmn x0, #2
+    b.eq .Lvcc_expired
+    cmp x0, #0
+    b.lt .Lvcc_bad_cert
+    ldr x9, [sp, #(192 + 80)]       // leaf key_type
+    cmp x9, #1
+    b.eq 1f
+    cmp x9, #2
+    b.ne .Lvcc_bad_cert
+1:  str x9, [sp, #1296]             // leaf_key_type
+    ldr x0, [sp, #1256]             // out_pub65
+    add x1, sp, #(192 + 160)
+    mov x2, #65
+    bl pe_memcpy
+    add x0, sp, #192
+    ldr x1, [sp, #1240]             // host
+    ldr x2, [sp, #1248]             // sni_len
+    ldr x3, [sp, #1264]             // target_ip
+    ldr x4, [sp, #1272]             // target_ip_len
+    bl tls_check_leaf_identity
+    cbz x0, .Lvcc_bad_cert
+
+    // 4. Walk peer chain: verify cert[i] signed by cert[i+1] (CA:TRUE, pathlen, valid time)
+    str xzr, [sp, #1304]            // i = 0
+.Lvcc_chain_lp:
+    ldr x23, [sp, #1304]
+    add x24, x23, #1
+    ldr x9, [sp, #1288]             // cert_count
+    cmp x24, x9
+    b.hs .Lvcc_ca_load
+    add x10, sp, #64
+    add x10, x10, x24, lsl #4
+    ldp x0, x1, [x10]
+    add x2, sp, #448                // next_info
+    ldr x3, [sp, #1280]
+    bl tls_parse_x509
+    cmn x0, #2
+    b.eq .Lvcc_expired
+    cmp x0, #0
+    b.lt .Lvcc_bad_cert
+    ldr x9, [sp, #(448 + 136)]      // next_info.pathlen
+    cmp x9, #0
+    b.lt 2f
+    ldr x23, [sp, #1304]
+    cmp x23, x9
+    b.hi .Lvcc_bad_cert
+2:  add x0, sp, #192
+    add x1, sp, #448
+    bl tls_verify_cert_sig
+    cbz x0, .Lvcc_bad_cert
+    add x0, sp, #192
+    add x1, sp, #448
+    mov x2, #256
+    bl pe_memcpy
+    ldr x23, [sp, #1304]
+    add x23, x23, #1
+    str x23, [sp, #1304]
+    b .Lvcc_chain_lp
+
+.Lvcc_ca_load:
+    // 5. Locate & open CA trust bundle (LUMA_TLS_CA_FILE -> SSL_CERT_FILE -> system bundles)
+    adr x0, .Lstr_env_luma_ca
+    mov x1, #17
+    add x2, sp, #704
+    mov x3, #512
+    bl tls_getenv
+    cbnz x0, .Lvcc_open_env
+    adr x0, .Lstr_env_ssl_ca
+    mov x1, #14
+    add x2, sp, #704
+    mov x3, #512
+    bl tls_getenv
+    cbnz x0, .Lvcc_open_env
+    adr x0, .Lstr_ca_path0
+    bl tls_open_ro
+    cmp x0, #0
+    b.ge .Lvcc_ca_opened
+    adr x0, .Lstr_ca_path1
+    bl tls_open_ro
+    cmp x0, #0
+    b.ge .Lvcc_ca_opened
+    adr x0, .Lstr_ca_path2
+    bl tls_open_ro
+    cmp x0, #0
+    b.ge .Lvcc_ca_opened
+    adr x0, .Lstr_ca_path3
+    bl tls_open_ro
+    cmp x0, #0
+    b.ge .Lvcc_ca_opened
+    b .Lvcc_unknown_ca
+
+.Lvcc_open_env:
+    add x0, sp, #704
+    bl tls_open_ro
+    cmp x0, #0
+    b.lt .Lvcc_unknown_ca
+
+.Lvcc_ca_opened:
+    str x0, [sp, #1312]             // ca_fd
+    // mmap 1064960B (0x104000: 1MiB PEM + 16KiB DER scratch)
+    mov x0, #0
+    movz x1, #0x4000
+    movk x1, #0x10, lsl #16
+    mov x2, #3
+    mov x3, #0x22
+    mov x9, #0x1002
+    cmp x22, #0
+    csel x3, x9, x3, ne
+    mov x4, #-1
+    mov x5, #0
+    mov x8, #222                    // Linux mmap
+    mov x16, #197                   // Darwin mmap
+    mov x9, #477                    // FreeBSD mmap
+    cmp x22, #2
+    csel x16, x9, x16, eq
+    bl pe_syscall6
+    cmn x0, #4095
+    b.hs .Lvcc_ca_close_fail
+    cmp x0, #0
+    b.le .Lvcc_ca_close_fail
+    str x0, [sp, #1320]             // ca_buf
+    mov x23, x0
+    mov x24, #0                     // total_read
+.Lvcc_ca_rd:
+    movz x9, #0xFFFF
+    movk x9, #0xF, lsl #16          // 1048575
+    sub x2, x9, x24
+    cbz x2, .Lvcc_ca_rd_done
+    ldr x0, [sp, #1312]
+    add x1, x23, x24
+    mov x8, #63                     // Linux read
+    mov x16, #3                     // Darwin/FreeBSD read
+    bl pe_syscall6
+    cmn x0, #4
+    b.eq .Lvcc_ca_rd
+    cmp x0, #0
+    b.le .Lvcc_ca_rd_done
+    add x24, x24, x0
+    b .Lvcc_ca_rd
+.Lvcc_ca_rd_done:
+    ldr x0, [sp, #1312]
+    bl tls_close_fd
+    strb wzr, [x23, x24]            // NUL-terminate PEM
+    str x23, [sp, #1328]            // pem_cur
+
+    // 6. Scan PEM CA certs for trust anchor match
+.Lvcc_pem_lp:
+    ldr x0, [sp, #1328]
+    bl tls_find_pem_cert
+    cbz x0, .Lvcc_ca_done
+    ldr x9, [sp, #1320]
+    movz x10, #0x10, lsl #16        // 1048576
+    add x1, x9, x10                 // ca_der
+    mov x2, #16384
+    bl pe_pem_decode_next
+    str x1, [sp, #1328]             // advance pem_cur
+    cbz x0, .Lvcc_pem_next
+    str x0, [sp, #1336]             // ca_der_len
+    ldr x9, [sp, #1320]
+    movz x10, #0x10, lsl #16
+    add x0, x9, x10
+    ldr x1, [sp, #1336]
+    add x2, sp, #448                // ca_info
+    ldr x3, [sp, #1280]             // now_sec
+    bl tls_parse_x509
+    cmp x0, #0
+    b.lt .Lvcc_pem_next             // skip expired/malformed CA
+
+    // Check A: exact DER match with any verified cert in peer chain
+    mov x25, #0
+    ldr x26, [sp, #1288]            // cert_count
+    ldr x27, [sp, #1336]            // ca_der_len
+.Lvcc_exact_lp:
+    cmp x25, x26
+    b.hs .Lvcc_chk_sign
+    add x10, sp, #64
+    add x10, x10, x25, lsl #4
+    ldp x0, x2, [x10]
+    cmp x2, x27
+    b.ne 4f
+    ldr x9, [sp, #1320]
+    movz x11, #0x10, lsl #16
+    add x1, x9, x11
+    bl pe_ct_memcmp
+    cbz x0, .Lvcc_trusted
+4:  add x25, x25, #1
+    b .Lvcc_exact_lp
+
+.Lvcc_chk_sign:
+    // Check B: CA signs chain top (cur_info) with valid pathLenConstraint
+    ldr x9, [sp, #(448 + 136)]      // ca.pathlen
+    cmp x9, #0
+    b.lt 5f
+    ldr x10, [sp, #1288]
+    sub x10, x10, #1
+    cmp x10, x9
+    b.hi .Lvcc_pem_next
+5:  add x0, sp, #192
+    add x1, sp, #448
+    bl tls_verify_cert_sig
+    cbnz x0, .Lvcc_trusted
+
+.Lvcc_pem_next:
+    ldr x0, [sp, #1328]
+    cbnz x0, .Lvcc_pem_lp
+    b .Lvcc_ca_done
+
+.Lvcc_trusted:
+    mov x9, #1
+    str x9, [sp, #1344]
+.Lvcc_ca_done:
+    ldr x0, [sp, #1320]
+    cbz x0, 6f
+    movz x1, #0x4000
+    movk x1, #0x10, lsl #16         // 1064960
+    mov x8, #215
+    mov x16, #73
+    bl pe_syscall6
+6:  ldr x9, [sp, #1344]
+    cbz x9, .Lvcc_unknown_ca
+    ldr x0, [sp, #1296]             // leaf_key_type (1 or 2)
+    b .Lvcc_ret
+
+.Lvcc_ca_close_fail:
+    ldr x0, [sp, #1312]
+    bl tls_close_fd
+.Lvcc_unknown_ca:
+    mov x0, #-14                    // TLS_ERR_UNKNOWN_CA (alert 48)
+    b .Lvcc_ret
+.Lvcc_expired:
+    mov x0, #-13                    // TLS_ERR_CERT_EXPIRED (alert 45)
+    b .Lvcc_ret
+.Lvcc_ill_err:
+    mov x0, #TLS_ERR_ILLEGAL
+    b .Lvcc_ret
+.Lvcc_dec_err:
+    mov x0, #TLS_ERR_DECODE
+    b .Lvcc_ret
+.Lvcc_bad_cert:
+    mov x0, #-12                    // TLS_ERR_BAD_CERT (alert 42)
+.Lvcc_ret:
+    ldp x27, x28, [sp, #48]
+    ldp x25, x26, [sp, #32]
+    ldp x23, x24, [sp, #16]
+    ldp x29, x30, [sp, #0]
+    add sp, sp, #1360
     ret
 
 // tls_verify_server_sig(x0=key_type, x1=pub65, x2=msg, x3=mlen, x4=scheme, x5=sig, x6=sig_len) -> x0=1|0
@@ -2583,21 +3788,28 @@ tls_handshake_client:
     bl tls_hs_ssl2_client
     b .Lhc_ret
 
-1:  // Validate SNI hostname (#280): omit if empty or IPv4/IPv6 literal, error if > 255 bytes
+1:  // Validate SNI hostname (#280) & capture IP literal for iPAddress SAN (C7)
     str xzr, [sp, #360]
+    str xzr, [sp, #944]             // target_ip_len = 0
     ldr x24, [sp, #344]
     cbz x24, 102f
     ldrb w9, [x24]
     cbz w9, 102f
     mov x0, x24
-    add x1, sp, #528
+    add x1, sp, #928                // target_ip[16]
     bl pe_parse_ipv4
-    cbnz x0, 102f
-    mov x0, x24
-    add x1, sp, #528
+    cbz x0, 101f
+    mov x9, #4
+    str x9, [sp, #944]
+    b 102f
+101: mov x0, x24
+    add x1, sp, #928
     bl pe_parse_ipv6
-    cbnz x0, 102f
-    mov x0, x24
+    cbz x0, 1015f
+    mov x9, #16
+    str x9, [sp, #944]
+    b 102f
+1015: mov x0, x24
     bl pe_strlen
     cmp x0, #255
     b.hi .Lhc_err_int
@@ -2886,6 +4098,12 @@ tls_handshake_client:
 152: // Optional TLS 1.3 HRR cookie ext (0x002C)
     ldr x11, [sp, #400]
     cbz x11, 16f
+    cmp x11, #8192
+    b.hi .Lhc_err_dec               // DA2-3 #2: cap HRR cookie <= 8192
+    add x12, x25, x11
+    add x12, x12, #6
+    cmp x12, #16384
+    b.hi .Lhc_err_dec               // DA2-3 #2: prevent msg_buf overflow / 16-bit trunc
     strb wzr, [x24, x25]
     add x25, x25, #1
     mov w12, #0x2C
@@ -3023,15 +4241,17 @@ tls_handshake_client:
     ldrb w10, [x24, x10]
     orr w9, w10, w9, lsl #8
     cbz w9, 21f
+    cmp w9, #8192
+    b.hi .Lhc_err_dec       // DA2-3 #2: cap HRR cookie <= 8192
     add x10, x9, #2
     cmp x10, x11
-    b.hi 21f
+    b.hi .Lhc_err_dec
     stp x12, x11, [sp, #-16]!
     str x9, [sp, #-16]!
     mov x0, x9
     blr x20
     ldr x9, [sp], #16
-    cbz x0, 204f
+    cbz x0, 203f
     str x0, [sp, #392 + 16]
     str x9, [sp, #400 + 16]
     ldr x12, [sp, #0]
@@ -3039,8 +4259,10 @@ tls_handshake_client:
     add x1, x1, #2
     mov x2, x9
     bl pe_memcpy
-204: ldp x12, x11, [sp], #16
+    ldp x12, x11, [sp], #16
     b 21f
+203: ldp x12, x11, [sp], #16
+    b .Lhc_err_int
 205: cmp w9, #0x0033        // key_share
     b.ne 21f
     cmp w11, #2
@@ -3267,38 +4489,17 @@ tls_handshake_client:
 302: // State 1: expect Certificate(11)
     cmp x1, #11
     b.ne .Lhc_err_unexp
-    // Parse TLS 1.3 Certificate: ctx_len(1) || ctx || list_len(3) || cert_len(3) || leaf_der ...
-    cmp x0, #8
-    b.lo .Lhc_err_dec
-    ldrb w10, [x24, #0]         // ctx_len (must be 0 for server cert)
-    cbnz w10, .Lhc_err_ill
-    ldrb w11, [x24, #1]
-    ldrb w12, [x24, #2]
-    ldrb w13, [x24, #3]
-    orr w11, w12, w11, lsl #8
-    orr w11, w13, w11, lsl #8   // list_len
-    add x14, x11, #4
-    cmp x14, x0
-    b.hi .Lhc_err_dec
-    cmp x11, #5
-    b.lo .Lhc_err_dec
-    ldrb w12, [x24, #4]
-    ldrb w13, [x24, #5]
-    ldrb w15, [x24, #6]
-    orr w12, w13, w12, lsl #8
-    orr w12, w15, w12, lsl #8   // leaf_cert_len
-    cbz w12, .Lhc_err_dec
-    add x15, x12, #5            // 3B cert_len + cert + 2B ext_len
-    cmp x15, x11
-    b.hi .Lhc_err_dec
-    add x0, x24, #7             // leaf_der
-    mov x1, x12                 // leaf_len
-    ldr x2, [sp, #344]          // host_cstr
-    ldr x3, [sp, #360]          // sni_len (0 if IP/empty)
-    add x4, sp, #656            // leaf_pub[72]
-    bl tls_parse_verify_leaf_cert
+    mov x1, x0                  // msg_len
+    mov x0, x24                 // msg_body
+    mov x2, #1                  // is_tls13 = 1
+    ldr x3, [sp, #344]          // host_cstr
+    ldr x4, [sp, #360]          // sni_len
+    add x5, sp, #656            // leaf_pub[72]
+    add x6, sp, #928            // target_ip[16]
+    ldr x7, [sp, #944]          // target_ip_len
+    bl tls_verify_cert_chain
     cmp x0, #1
-    b.lt .Lhc_err_hs
+    b.lt .Lhc_err_code
     str x0, [sp, #728]          // leaf_key_type (1=Ed25519, 2=P-256)
     mov x9, #2
     str x9, [sp, #736]
@@ -3433,35 +4634,17 @@ tls_handshake_client:
 .Lhc_leg_cert:
     cmp x1, #11                 // Certificate
     b.ne .Lhc_err_unexp
-    cmp x0, #7
-    b.lo .Lhc_err_dec
-    ldrb w10, [x24, #0]
-    ldrb w11, [x24, #1]
-    ldrb w12, [x24, #2]
-    orr w10, w11, w10, lsl #8
-    orr w10, w12, w10, lsl #8   // list_len
-    add x14, x10, #3
-    cmp x14, x0
-    b.hi .Lhc_err_dec
-    cmp x10, #4
-    b.lo .Lhc_err_dec
-    ldrb w11, [x24, #3]
-    ldrb w12, [x24, #4]
-    ldrb w13, [x24, #5]
-    orr w11, w12, w11, lsl #8
-    orr w11, w13, w11, lsl #8   // leaf_cert_len
-    cbz w11, .Lhc_err_dec
-    add x15, x11, #3
-    cmp x15, x10
-    b.hi .Lhc_err_dec
-    add x0, x24, #6             // leaf_der
-    mov x1, x11
-    ldr x2, [sp, #344]          // host_cstr
-    ldr x3, [sp, #360]          // sni_len
-    add x4, sp, #656            // leaf_pub
-    bl tls_parse_verify_leaf_cert
+    mov x1, x0                  // msg_len
+    mov x0, x24                 // msg_body
+    mov x2, #0                  // is_tls13 = 0
+    ldr x3, [sp, #344]          // host_cstr
+    ldr x4, [sp, #360]          // sni_len
+    add x5, sp, #656            // leaf_pub
+    add x6, sp, #928            // target_ip
+    ldr x7, [sp, #944]          // target_ip_len
+    bl tls_verify_cert_chain
     cmp x0, #1
-    b.lt .Lhc_err_hs
+    b.lt .Lhc_err_code
     str x0, [sp, #728]          // leaf_key_type
     mov x9, #1
     str x9, [sp, #736]
@@ -3707,6 +4890,21 @@ tls_handshake_client:
     mov x0, x23
     bl tls_fail_alert
 .Lhc_ret:
+    mov x24, x0
+    add x0, x23, #928       // wipe handshake/master secrets
+    mov w1, #0
+    mov x2, #112
+    bl pe_memset
+    add x14, x23, #TLS_HI_BASE
+    add x0, x14, #(TLS_S_HS_SECRET - TLS_HI_BASE)
+    mov w1, #0
+    mov x2, #48
+    bl pe_memset
+    add x0, sp, #64         // wipe ephemeral X25519/P-256 priv, shared secret, app secrets
+    mov w1, #0
+    mov x2, #896
+    bl pe_memset
+    mov x0, x24
     ldp x27, x28, [sp, #48]
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
@@ -4881,6 +6079,23 @@ tls_handshake_server:
     mov x0, x23
     bl tls_fail_alert
 .Lhs_ret:
+    mov x24, x0
+    str xzr, [x23, #2136]   // drop seed_ptr
+    add x14, x23, #TLS_HI_BASE
+    str xzr, [x14, #(TLS_RSA_KEY_PTR - TLS_HI_BASE)]
+    add x0, x14, #(TLS_S_HS_SECRET - TLS_HI_BASE)
+    mov w1, #0
+    mov x2, #48
+    bl pe_memset
+    add x0, x23, #928       // wipe handshake/master secrets and any per-conn ed_seed/key_priv
+    mov w1, #0
+    mov x2, #144
+    bl pe_memset
+    add x0, sp, #64         // wipe ephemeral X25519 priv, shared secret, app secrets
+    mov w1, #0
+    mov x2, #608
+    bl pe_memset
+    mov x0, x24
     ldp x27, x28, [sp, #48]
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
@@ -5261,14 +6476,17 @@ tls_app_recv:
     mov x0, #TLS_ERR_INTERNAL
     b .Lpe_tls_conn_fail
 
-// Helper: copy server cert/key/chain fields from srv(x23) to conn(x28) (#89)
+// Helper: copy server cert/chain metadata from srv(x23) to conn(x28) (#89)
+// Keep private seed/key solely in srv; conn+2136 borrows &srv->TLS_KEY_PRIV during handshake only.
 .Ltls_copy_srv_cert:
     stp x29, x30, [sp, #-16]!
     mov x29, sp
-    add x0, x28, #TLS_KEY_PRIV
-    add x1, x23, #TLS_KEY_PRIV
-    mov x2, #1096
+    add x0, x28, #TLS_ED_PUB
+    add x1, x23, #TLS_ED_PUB
+    mov x2, #1064
     bl pe_memcpy
+    add x9, x23, #TLS_KEY_PRIV
+    str x9, [x28, #2136]    // seed_ptr -> srv->TLS_KEY_PRIV (cleared when handshake returns)
     add x14, x23, #TLS_HI_BASE
     add x15, x28, #TLS_HI_BASE
     ldr x9,  [x14, #(TLS_RSA_KEY_PTR - TLS_HI_BASE)]
@@ -5287,6 +6505,12 @@ tls_app_recv:
     ldr x0, [x19, #0]
     bl tls_get_obj
     cbz x0, .Lpe_ret_neg1
+    ldr x9, [x0, #TLS_MAGIC]
+    mov x10, #0x544D
+    cmp x9, x10
+    b.ne .Lpe_ret_neg1
+    ldr x9, [x0, #TLS_IS_DTLS]
+    cbnz x9, .Lpe_ret_neg1
     mov x23, x0
     ldr x0, [x23, #TLS_FD]
     mov x1, #0
@@ -5330,6 +6554,12 @@ tls_app_recv:
     ldr x0, [x19, #0]
     bl tls_get_obj
     cbz x0, .Lpe_ret_neg1
+    ldr x9, [x0, #TLS_MAGIC]
+    mov x10, #0x544D
+    cmp x9, x10
+    b.ne .Lpe_ret_neg1
+    ldr x9, [x0, #TLS_IS_DTLS]
+    cbz x9, .Lpe_ret_neg1
     mov x23, x0
     mov x0, #0x544C
     bl tls_alloc_obj
@@ -5413,6 +6643,10 @@ tls_app_recv:
     ldr x0, [x19, #0]
     bl tls_get_obj
     cbz x0, .Lpe_ret_neg1
+    ldr x9, [x0, #TLS_MAGIC]
+    mov x10, #0x544C
+    cmp x9, x10
+    b.ne .Lpe_ret_neg1
     mov x23, x0
     ldr x24, [x19, #16]
     mov x0, x24
@@ -5428,10 +6662,16 @@ tls_app_recv:
     ldr x0, [x19, #0]
     bl tls_get_obj
     cbz x0, .Lpe_ret_neg1
+    ldr x9, [x0, #TLS_MAGIC]
+    mov x10, #0x544C
+    cmp x9, x10
+    b.ne .Lpe_ret_neg1
     mov x23, x0
     ldr x1, [x19, #16]      // buf
     ldr x9, [x19, #24]      // buf_cap
     ldr x2, [x19, #32]      // len
+    cmp x2, #0
+    b.lt .Lpe_ret_neg1
     cmp x2, x9
     csel x2, x9, x2, hi
     mov x0, x23
@@ -5443,6 +6683,10 @@ tls_app_recv:
     ldr x0, [x19, #0]
     bl tls_get_obj
     cbz x0, .Lpe_tls_empty_str
+    ldr x9, [x0, #TLS_MAGIC]
+    mov x10, #0x544C
+    cmp x9, x10
+    b.ne .Lpe_tls_empty_str
     mov x23, x0
     ldr x24, [x19, #16]
     cmp x24, #1
@@ -5464,6 +6708,7 @@ tls_app_recv:
 .Lpe_tls_empty_str:
     mov x0, #1
     blr x20
+    cbz x0, .Lpe_ret
     strb wzr, [x0]
     b .Lpe_ret
 
@@ -5472,6 +6717,10 @@ tls_app_recv:
     ldr x0, [x19, #0]
     bl tls_get_obj
     cbz x0, .Lpe_ret_neg1
+    ldr x9, [x0, #TLS_MAGIC]
+    mov x10, #0x544C
+    cmp x9, x10
+    b.ne .Lpe_ret_neg1
     ldr x1, [x19, #16]
     ldr x2, [x19, #24]
     bl tls_app_recv
@@ -5482,6 +6731,10 @@ tls_app_recv:
     ldr x0, [x19, #0]
     bl tls_get_obj
     cbz x0, .Lpe_ret_neg1
+    ldr x9, [x0, #TLS_MAGIC]
+    mov x10, #0x544C
+    cmp x9, x10
+    b.ne .Lpe_ret_neg1
     ldr x0, [x0, #TLS_NEG_VER]
     b .Lpe_ret
 

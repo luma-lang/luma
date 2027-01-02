@@ -1840,25 +1840,12 @@ a64_emit_for_range_reg:
     call a64_rewind_loop_strings
 1:  call a64_safe_str_set
 
-    # Push signed constant range [lo, hi] onto BCE stack only if depth < 8 (#829, #145)
+    # Push signed constant range [lo, hi] onto BCE stack if immutable `for (const i of lo..[=]hi)` (#829, #145, GHSA-q8q7-vhh9-9fmf)
     mov dword ptr [rbp - 56], 0
     cmp dword ptr [rbp - 48], 0; jne 19f
-    cmp qword ptr [rip + a64_fr_depth], 8; jae 19f
-    mov rax, qword ptr [r12 + NODE_OFF_A]; cmp rax, -1; je 19f
-    shl rax, NODE_SHIFT; add rax, qword ptr [rip + g_nodes]
-    cmp dword ptr [rax + NODE_OFF_KIND], NODE_INT; jne 19f
-    test dword ptr [rax + NODE_OFF_FLAGS], FLAG_LIT_BIG | FLAG_LIT_NEGBIG; jnz 19f
-    mov rsi, qword ptr [rax + NODE_OFF_A]
-    mov rax, qword ptr [r12 + NODE_OFF_B]; cmp rax, -1; je 19f
-    shl rax, NODE_SHIFT; add rax, qword ptr [rip + g_nodes]
-    cmp dword ptr [rax + NODE_OFF_KIND], NODE_INT; jne 19f
-    test dword ptr [rax + NODE_OFF_FLAGS], FLAG_LIT_BIG | FLAG_LIT_NEGBIG; jnz 19f
-    mov rdx, qword ptr [rax + NODE_OFF_A]
-    test dword ptr [r12 + NODE_OFF_EXTRA], 1; jnz 18f
-    dec rdx
-18: mov edi, dword ptr [r12 + NODE_OFF_SYM]
+    mov rdi, r12
     call a64_fr_push
-    mov dword ptr [rbp - 56], 1
+    mov dword ptr [rbp - 56], eax
 19: mov rdi, qword ptr [r12 + NODE_OFF_C]
     call a64_emit_block
     cmp dword ptr [rbp - 56], 0; je 20f
@@ -2239,13 +2226,12 @@ a64_emit_for_range_reg:
     jne 1f
     mov r8d, r9d
     or r8d, 0x40000000
-    jmp 2f
 1:  push r8
     mov rsi, r8
     mov edi, DEFER_EXIT_LOOP
     call backend_emit_deferred
     pop r8
-2:  push r8
+    push r8
     call a64_emit_b_ph
     pop r8
     mov rcx, qword ptr [rip + a64_brk_cnt]
@@ -2281,9 +2267,11 @@ a64_emit_for_range_reg:
     test dword ptr [rax + FN_OFF_FLAGS], FLAG_FN_SRET
     jnz .Las_ret_sret
     mov rdi, qword ptr [r12 + NODE_OFF_A]
+    test dword ptr [rax + FN_OFF_FLAGS], FLAG_FN_ASYNC
+    jnz 20f                                 # async fn returns f64 bits directly in x0
     cmp dword ptr [rax + FN_OFF_RET_TYPE], TY_F64
     je .Las_ret_f64
-    cmp rdi, -1
+20: cmp rdi, -1
     je 1f
     mov rcx, rdi; shl rcx, NODE_SHIFT; add rcx, qword ptr [rip + g_nodes]
     # The accumulator check for an additive recursive return belongs
@@ -2583,7 +2571,17 @@ a64_emit_for_range_reg:
     test dword ptr [r12 + NODE_OFF_FLAGS], FLAG_DEFER_SCOPE
     jz 1f
     mov rsi, qword ptr [rip + a64_loop_depth]
-    mov rdx, qword ptr [rip + a64_try_frame]
+    mov r9, qword ptr [rip + a64_sw_depth]
+    test r9, r9
+    jz 2f
+    cmp r9, 64
+    jae 2f
+    lea r10, [rip + a64_sw_lstack]
+    cmp rsi, qword ptr [r10 + r9 * 8]
+    jne 2f
+    mov esi, r9d
+    or esi, 0x40000000
+2:  mov rdx, qword ptr [rip + a64_try_frame]
     lea rcx, [rip + a64_emit_block]
     call backend_emit_defer_scope
     jmp .Las_ret
@@ -3107,6 +3105,7 @@ a64_emit_switch:
     call .Lasw_emit_arm
 
 .Lasw_patch:
+    # Restore each branch opcode before patching its displacement.
     mov r13, qword ptr [rip + g_code_len]
     mov r14, qword ptr [rip + g_code_buf]
     mov ebx, dword ptr [rbp - 48]

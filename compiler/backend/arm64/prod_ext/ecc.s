@@ -1168,7 +1168,12 @@ pe_x25519_raw:
     mov x0, #32
     mov x10, #-1
     cmp x9, #0
-    csel x0, x10, x0, eq
+    csel x23, x10, x0, eq
+    add x0, sp, #64
+    mov w1, #0
+    mov x2, #288
+    bl pe_memset
+    mov x0, x23
 
     ldp x27, x28, [sp, #48]
     ldp x25, x26, [sp, #32]
@@ -1457,6 +1462,9 @@ ed_sc_reduce:
     ldp x8, x9, [sp, #64]
     stp x6, x7, [x23, #0]
     stp x8, x9, [x23, #16]
+    stp xzr, xzr, [sp, #48]
+    stp xzr, xzr, [sp, #64]
+    str xzr, [sp, #80]
     ldp x23, x24, [sp, #16]
     ldp x29, x30, [sp], #112
     ret
@@ -1516,6 +1524,10 @@ ed_sc_muladd:
     mov  x0, x23
     add  x1, sp, #48
     bl   ed_sc_reduce
+    stp  xzr, xzr, [sp, #48]
+    stp  xzr, xzr, [sp, #64]
+    stp  xzr, xzr, [sp, #80]
+    stp  xzr, xzr, [sp, #96]
     ldp x23, x24, [sp, #16]
     ldp x29, x30, [sp], #112
     ret
@@ -1537,6 +1549,17 @@ ed_decode:
     ldrb w9, [sp, #79]
     and w9, w9, #0x7f
     strb w9, [sp, #79]
+    // Reject non-canonical y >= p (p = 2^255 - 19, RFC 8032 §5.1.3)
+    ldp x0, x1, [sp, #48]
+    ldp x2, x3, [sp, #64]
+    mov x9, #-19
+    mov x10, #-1
+    mov x11, #0x7fffffffffffffff
+    subs xzr, x0, x9
+    sbcs xzr, x1, x10
+    sbcs xzr, x2, x10
+    sbcs xzr, x3, x11
+    b.hs 8f
     // one = 1
     mov x9, #1
     stp x9, xzr, [sp, #240]
@@ -1652,7 +1675,15 @@ ed_decode:
     3:  add x0, sp, #176
     add x1, sp, #176
     bl fe4_freeze
-    ldrb w9, [sp, #176]
+    // Reject x == 0 && sign == 1 (RFC 8032 §5.1.3)
+    ldp x9, x10, [sp, #176]
+    ldp x11, x12, [sp, #192]
+    orr x9, x9, x10
+    orr x11, x11, x12
+    orr x9, x9, x11
+    cbnz x9, 31f
+    cbnz w24, 8f
+31: ldrb w9, [sp, #176]
     and w9, w9, #1
     cmp w9, w24
     b.eq 4f
@@ -2249,6 +2280,8 @@ p256_swap32:
     ldr x2, [x19, #24]
     ldr x3, [x19, #32]
     bl pe_ed25519_sign_raw
+    cmp x0, #0
+    b.lt .Lpe_ret_neg1
     mov x0, #64
     b .Lpe_ret
 
@@ -2412,6 +2445,8 @@ pe_ecdsa_p256_sign_der:
     ldr x9, [sp, #416]          // R.inf
     cbnz x9, .Lecdsa_retry
     // r_le = R.x mod n
+    stp xzr, xzr, [sp, #240]
+    stp xzr, xzr, [sp, #256]
     add x0, sp, #176
     add x1, sp, #352
     add x2, sp, #240            // zero32
@@ -2725,6 +2760,9 @@ pe_ed25519_verify_raw:
     mov x24, x1                 // msg
     mov x25, x2                 // mlen
     mov x26, x3                 // sig
+    mov x9, #0x7fffffff
+    cmp x25, x9
+    b.hi .Ledv_fail
     // Check S < L
     add x9, x26, #32
     ldp x0, x1, [x9, #0]

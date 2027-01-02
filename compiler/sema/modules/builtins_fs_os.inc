@@ -1074,9 +1074,13 @@ sema_check_buf_mut_arg:
 .Lsbo_now_ms_basic:
     call .Lsbf_check_basic_hosted
     jmp .Lsbo_now_ms_go
-# os.cpuCount() / time.nowNs() / time.unixMs() / time.unixSec() (64-bit hosted only)
+# time.nowNs() (64-bit hosted including Windows via QueryPerformanceCounter)
 .Lsbo_now_ms:
     call .Lsbf_check_hosted
+    jmp .Lsbo_now_ms_go
+# os.cpuCount() / time.unixMs() / time.unixSec() (64-bit POSIX hosted only; E0501 on Windows)
+.Lsbo_now_ms_posix:
+    call .Lsbf_check_posix
 .Lsbo_now_ms_go:
     mov dword ptr [r12 + NODE_OFF_TYPE], TY_I64
     cmp r13d, 0; jne .Lse_arity_err_bi

@@ -162,10 +162,12 @@ pe_uuid_empty:
 // ============================================================================
 .Lpe_op_uuid_v4:
     sub sp, sp, #48
+    stp xzr, xzr, [sp]
     mov x0, sp
     mov x1, #16
 
     bl pe_getrandom
+    cbnz x0, 8f
     ldrb w9, [sp, #6]
     and w9, w9, #0x0f
     orr w9, w9, #0x40
@@ -181,6 +183,9 @@ pe_uuid_empty:
     mov x1, x0
     mov x0, sp
     bl pe_uuid_format
+    add sp, sp, #48
+    b .Lpe_ret
+8:  bl pe_uuid_empty
     add sp, sp, #48
     b .Lpe_ret
 9:  add sp, sp, #48
@@ -224,10 +229,12 @@ pe_uuid_empty:
     orr x12, x12, #0x70
     strb w12, [sp, #6]
     strb w10, [sp, #7]
+    str xzr, [sp, #8]
     add x0, sp, #8
     mov x1, #8
 
     bl pe_getrandom
+    cbnz x0, 8f
     ldrb w9, [sp, #8]
     and w9, w9, #0x3f
     orr w9, w9, #0x80
@@ -239,6 +246,9 @@ pe_uuid_empty:
     mov x1, x0
     mov x0, sp
     bl pe_uuid_format
+    add sp, sp, #48
+    b .Lpe_ret
+8:  bl pe_uuid_empty
     add sp, sp, #48
     b .Lpe_ret
 9:  add sp, sp, #48
@@ -908,25 +918,37 @@ pe_aes_cbc_apply:
     ldr x8, [sp, #32]
     sub x9, x8, #1
     ldrb w10, [x23, x9]
-    cmp w10, #1
-    b.lo .Lacbc_fail
-    cmp w10, #16
-    b.hi .Lacbc_fail
-    mov x11, #0
-
+    // Constant-time PKCS#7 check: pad >= 1 && pad <= 16 && pad <= inlen
+    sub x11, x10, #1
+    lsr x11, x11, #63
+    mov x12, #16
+    sub x12, x12, x10
+    lsr x12, x12, #63
+    orr x11, x11, x12
+    subs xzr, x8, x10
+    cset x12, lo
+    orr x11, x11, x12
+    add x14, x23, x9
+    mov x12, #0
 .Lacbc_padv:
-    cmp x11, x10
-    b.hs .Lacbc_padok
-    sub x12, x8, x10
-    add x12, x12, x11
-    ldrb w13, [x23, x12]
-    cmp w13, w10
-    b.ne .Lacbc_fail
-    add x11, x11, #1
-    b .Lacbc_padv
-.Lacbc_padok:
+    sub x13, x12, x10
+    asr x13, x13, #63
+    sub x15, x14, x12
+    ldrb w16, [x15]
+    eor x16, x16, x10
+    and x16, x16, x13
+    orr x11, x11, x16
+    add x12, x12, #1
+    cmp x12, #16
+    b.lo .Lacbc_padv
+    cbnz x11, .Lacbc_dec_fail
     sub x0, x8, x10
     b .Lacbc_ret
+.Lacbc_dec_fail:
+    mov x0, x23
+    mov w1, #0
+    ldr x2, [sp, #32]
+    bl pe_memset
 .Lacbc_fail:
     mov x0, #-1
 .Lacbc_ret:

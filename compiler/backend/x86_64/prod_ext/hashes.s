@@ -61,6 +61,7 @@ xpe_sha1_raw:
 4:  mov eax, dword ptr [rsp + rcx * 4]; bswap eax
     mov dword ptr [r14 + rcx * 4], eax
     inc rcx; cmp rcx, 5; jb 4b
+    mov rdi, rsp; xor esi, esi; mov edx, 160; call xpe_memset
     add rsp, 168
     pop r15; pop r14; pop r13; pop r12; pop rbx; pop rbp; ret
 
@@ -161,6 +162,7 @@ xpe_sha1_raw:
     add dword ptr [r10 + 12], edx
     add dword ptr [r10 + 16], ebp
     dec r14; jnz 1b
+    mov rdi, rsp; xor esi, esi; mov edx, 320; call xpe_memset
     mov rsp, qword ptr [rsp + 320]
     pop r14; pop r13; pop r12; pop rbp; pop rbx; ret
 8:
@@ -276,6 +278,7 @@ xpe_sha256_raw:
 4:  mov eax, dword ptr [rsp + rcx * 4]; bswap eax
     mov dword ptr [r14 + rcx * 4], eax
     inc rcx; cmp rcx, 8; jb 4b
+    mov rdi, rsp; xor esi, esi; mov edx, 416; call xpe_memset
     add rsp, 424
     pop r15; pop r14; pop r13; pop r12; pop rbx; pop rbp; ret
 
@@ -451,6 +454,7 @@ xpe_sha512_raw:
 5:  mov rax, qword ptr [rsp + rcx * 8]; bswap rax
     mov qword ptr [r14 + rcx * 8], rax
     inc rcx; cmp rcx, r8; jb 5b
+    mov rdi, rsp; xor esi, esi; mov edx, 832; call xpe_memset
     add rsp, 864
     pop r15; pop r14; pop r13; pop r12; pop rbx; pop rbp; ret
 
@@ -590,6 +594,8 @@ xpe_hmac_sha256_raw:
 4:  mov al, byte ptr [rsp + rcx]; xor al, 0x5c; mov byte ptr [rsp + 64 + rcx], al
     inc rcx; cmp rcx, 64; jb 4b
     lea rdi, [rsp + 64]; mov esi, 96; mov rdx, qword ptr [rsp + 192]; call xpe_sha256_raw
+    mov rdi, rbx; xor esi, esi; mov rdx, qword ptr [rsp + 184]; add rdx, 64; call xpe_memset
+    mov rdi, rsp; xor esi, esi; mov edx, 160; call xpe_memset
     add rsp, 224
     pop r15; pop r14; pop r12; pop rbx; pop rbp; ret
 
@@ -623,41 +629,68 @@ xpe_hmac_sha512_raw:
     mov rcx, qword ptr [rsp + 360]
     mov esi, 192; test rcx, rcx; jz 5f; mov esi, 176
 5:  mov rdx, qword ptr [rsp + 352]; call xpe_sha512_raw
+    mov rdi, rbx; xor esi, esi; mov rdx, qword ptr [rsp + 344]; add rdx, 128; call xpe_memset
+    mov rdi, rsp; xor esi, esi; mov edx, 320; call xpe_memset
     add rsp, 384
     pop r15; pop r14; pop r12; pop rbx; pop rbp; ret
 
-# xpe_hkdf_expand_raw(rdi=prk32, rsi=info, rdx=ilen, rcx=out, r8=olen)
+# xpe_hkdf_expand_raw(rdi=prk32, rsi=info, rdx=ilen, rcx=out, r8=olen) -> rax=0 ok, -1 err
 xpe_hkdf_expand_raw:
     push rbp; mov rbp, rsp
     push rbx; push r12; push r14; push r15
-    sub rsp, 608
-    # [rsp+0..31]: T, [rsp+32..543]: msg(512B), [rsp+544..599]: locals
+    sub rsp, 624
+    # [rsp+0..31]: T, [rsp+32..543]: msg(512B), [rsp+544..623]: locals
+    # [592]=msg_buf, [600]=msg_cap (0=stack), [608]=ret_val, [616]=chunk
     mov qword ptr [rsp + 544], rdi; mov qword ptr [rsp + 552], rsi
     mov qword ptr [rsp + 560], rdx; mov qword ptr [rsp + 568], rcx
     mov qword ptr [rsp + 576], r8
     mov qword ptr [rsp + 584], 0        # pos
-    xor r12d, r12d                      # tlen = 0
+    mov qword ptr [rsp + 600], 0        # msg_cap
+    mov qword ptr [rsp + 608], 0        # ret_val
+    cmp rdx, 0x1000000; ja 8f           # reject negative or >16 MiB info
+    cmp r8, 8160; ja 8f                 # reject negative or >255*32 olen
+    cmp rdx, 479; ja 0f                 # 32 + ilen + 1 <= 512 => ilen <= 479
+    lea rax, [rsp + 32]
+    mov qword ptr [rsp + 592], rax
+    jmp 10f
+0:  lea rdi, [rdx + 33]
+    call r13
+    test rax, rax; jz 8f
+    mov qword ptr [rsp + 592], rax
+    mov rax, qword ptr [rsp + 560]; add rax, 33
+    mov qword ptr [rsp + 600], rax
+10: xor r12d, r12d                      # tlen = 0
     mov ebx, 1                          # ctr = 1
 1:  mov rax, qword ptr [rsp + 584]
     cmp rax, qword ptr [rsp + 576]; jae 9f
     test r12, r12; jz 2f
-    lea rdi, [rsp + 32]; mov rsi, rsp; mov edx, 32; call xpe_memcpy
-2:  lea rdi, [rsp + 32 + r12]; mov rsi, qword ptr [rsp + 552]; mov rdx, qword ptr [rsp + 560]; call xpe_memcpy
+    mov rdi, qword ptr [rsp + 592]; mov rsi, rsp; mov edx, 32; call xpe_memcpy
+2:  mov rdi, qword ptr [rsp + 592]; add rdi, r12
+    mov rsi, qword ptr [rsp + 552]; mov rdx, qword ptr [rsp + 560]; call xpe_memcpy
+    mov rdx, qword ptr [rsp + 592]
     mov rax, r12; add rax, qword ptr [rsp + 560]
-    mov byte ptr [rsp + 32 + rax], bl
+    mov byte ptr [rdx + rax], bl
     inc rax
     mov rdi, qword ptr [rsp + 544]; mov esi, 32
-    lea rdx, [rsp + 32]; mov rcx, rax; mov r8, rsp
+    mov rcx, rax; mov r8, rsp
     call xpe_hmac_sha256_raw
     mov r12d, 32; inc ebx
     mov rax, qword ptr [rsp + 584]
     mov rcx, qword ptr [rsp + 576]; sub rcx, rax
     cmp rcx, 32; jbe 3f; mov ecx, 32
-3:  mov rdi, qword ptr [rsp + 568]; add rdi, rax
-    mov rsi, rsp; mov rdx, rcx; push rcx; call xpe_memcpy; pop rcx
+3:  mov qword ptr [rsp + 616], rcx
+    mov rdi, qword ptr [rsp + 568]; add rdi, rax
+    mov rsi, rsp; mov rdx, rcx; call xpe_memcpy
+    mov rcx, qword ptr [rsp + 616]
     add qword ptr [rsp + 584], rcx
     jmp 1b
-9:  add rsp, 608
+8:  mov qword ptr [rsp + 608], -1
+9:  mov rdx, qword ptr [rsp + 600]
+    test rdx, rdx; jz 91f
+    mov rdi, qword ptr [rsp + 592]; xor esi, esi; call xpe_memset
+91: mov rdi, rsp; xor esi, esi; mov edx, 544; call xpe_memset
+    mov rax, qword ptr [rsp + 608]
+    add rsp, 624
     pop r15; pop r14; pop r12; pop rbx; pop rbp; ret
 
 # ============================================================================
@@ -722,13 +755,25 @@ xpe_hkdf_expand_raw:
 
 .Lxpe_op_hkdf_exp:
     sub rsp, 320
+    mov rdi, rsp; xor esi, esi; mov edx, 32; call xpe_memset
     mov rbx, qword ptr [r12 + 32]
+    test rbx, rbx; jle .Lxpe_hkdf_exp_empty
     cmp rbx, 255; jbe 1f; mov ebx, 255
 1:  mov rdi, qword ptr [r12 + 0]; call xpe_strlen
+    cmp rax, 64; jne .Lxpe_hkdf_exp_empty
     mov rdi, qword ptr [r12 + 0]; mov rsi, rax; mov rdx, rsp; mov ecx, 32
     call xpe_hex_to_bytes
+    cmp rax, 32; jne .Lxpe_hkdf_exp_empty
     mov rdi, qword ptr [r12 + 16]; call xpe_strlen
     mov rdi, rsp; mov rsi, qword ptr [r12 + 16]; mov rdx, rax
     lea rcx, [rsp + 32]; mov r8, rbx; call xpe_hkdf_expand_raw
+    test rax, rax; js .Lxpe_hkdf_exp_empty
     lea rdi, [rsp + 32]; mov rsi, rbx; call xpe_bytes_to_hex
+    jmp .Lxpe_hkdf_exp_done
+.Lxpe_hkdf_exp_empty:
+    mov rdi, rsp; xor esi, esi; call xpe_bytes_to_hex
+.Lxpe_hkdf_exp_done:
+    mov rbx, rax
+    mov rdi, rsp; xor esi, esi; mov edx, 320; call xpe_memset
+    mov rax, rbx
     add rsp, 320; jmp .Lxpe_ret

@@ -2204,27 +2204,39 @@ HWCAP .Lse_hwcap, x26
     cmp x26, #3
     b.hs .Lse_rsu_out
     cmp x26, #1
-    b.ne .Lse_rsu_lin
+    b.ne .Lse_rsu_init
     mov x0, sp
     mov x1, #8
     mov x16, #500
     svc #0x80
-    b .Lse_rsu_out
+    b.cc .Lse_rsu_out
+    b .Lse_rsu_err
+.Lse_rsu_init:
+    mov x27, sp
+    mov x28, #8
 .Lse_rsu_lin:
-    mov x0, sp
-    mov x1, #8
+    cbz x28, .Lse_rsu_out
+    mov x0, x27
+    mov x1, x28
     mov x2, #0
     mov x8, #278
     cbz x26, 1f
     mov x8, #563                    // FreeBSD SYS_getrandom
 1:  svc #0
     cbz x26, 2f
-    b.cc .Lse_rsu_out
+    b.cc 3f
     cmp x0, #4
     b.eq .Lse_rsu_lin
-    b .Lse_rsu_out
+    b .Lse_rsu_err
 2:  cmn x0, #4
     b.eq .Lse_rsu_lin
+3:  cmp x0, #0
+    b.le .Lse_rsu_err
+    add x27, x27, x0
+    sub x28, x28, x0
+    b .Lse_rsu_lin
+.Lse_rsu_err:
+    str xzr, [sp]
 .Lse_rsu_out:
     ldr x0, [sp]
     add sp, sp, #16

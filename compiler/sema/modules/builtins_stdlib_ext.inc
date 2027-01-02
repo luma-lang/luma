@@ -9,7 +9,7 @@
     mov eax, TY_STR; jmp .Lse_ret
 
 .Lsbx_u64_0_hosted:
-    call .Lsbf_check_hosted
+    call .Lsbf_check_posix
     jmp .Lsbx_u64_0_go
 .Lsbx_u64_0:
     call .Lsbf_check_alloc
@@ -89,7 +89,7 @@
 
 # crypto.randomBytes(buf: u8[], len: i64): i64
 .Lsbx_i64_mu8buf_i64:
-    call .Lsbf_check_hosted
+    call .Lsbf_check_posix
     mov dword ptr [r12 + NODE_OFF_TYPE], TY_I64
     cmp r13d, 2; jne .Lse_arity_err_bi
     mov rax, r14; shl rax, NODE_SHIFT; add rax, qword ptr [rip + g_nodes]
@@ -106,7 +106,7 @@
     mov eax, ebx
     sub eax, BUILTIN_PROD_BASE
     # DNS/IPv6 and udpSendToBytes6 need POSIX. TLS/DTLS need networking.
-    # ops 47..48 (uuid.v4/v7) require a hosted OS (#569); all others require alloc.
+    # ops 47..48 (uuid.v4/v7) require POSIX CSPRNG/clock (#569); all others require alloc.
     cmp eax, 96
     je 15f
     cmp eax, 25
@@ -116,9 +116,8 @@
     cmp eax, 46
     jbe 16f
     cmp eax, 48
-    ja 1f
-    call .Lsbf_check_hosted
-    jmp 2f
+    jbe 15f
+    jmp 1f
 16: call .Lsbf_check_net
     jmp 2f
 15: call .Lsbf_check_posix

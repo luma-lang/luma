@@ -1130,6 +1130,13 @@ pe_aes_gcm_cached:
 
     // Save updated g_acc back to [sp_orig+400] = [sp+656] and restore d8..d15!
     str q24, [sp, #656]
+    movi v7.16b, #0
+    stp q7, q7, [sp, #64]
+    stp q7, q7, [sp, #96]
+    stp q7, q7, [sp, #128]
+    stp q7, q7, [sp, #160]
+    stp q7, q7, [sp, #192]
+    stp q7, q7, [sp, #224]
     ldp d8,  d9,  [sp, #0]
     ldp d10, d11, [sp, #16]
     ldp d12, d13, [sp, #32]
@@ -1340,6 +1347,12 @@ pe_aes_gcm_cached:
 5:  ldr x0, [sp, #456]
 
 .Lgcm_done:
+    mov x23, x0
+    add x0, sp, #64
+    mov w1, #0
+    mov x2, #368
+    bl pe_memset
+    mov x0, x23
     ldp x27, x28, [sp, #48]
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
@@ -1548,6 +1561,10 @@ pe_aes_cbc_cached:
 
 .Lcbc_done:
     str q16, [x23]
+    add x0, sp, #64
+    mov w1, #0
+    mov x2, #240
+    bl pe_memset
     ldp x27, x28, [sp, #48]
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
@@ -2166,6 +2183,10 @@ pe_aes_cbc_sw:
 .Lcbcsw_done:
     ldr q0, [sp, #304]
     str q0, [x23]
+    add x0, sp, #64
+    mov w1, #0
+    mov x2, #272
+    bl pe_memset
     ldp x27, x28, [sp, #48]
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
@@ -2255,6 +2276,9 @@ pe_chacha20_block:
     add v3.4s, v3.4s, v7.4s
     stp q0, q1, [x3]
     stp q2, q3, [x3, #32]
+    movi v4.16b, #0
+    stp q4, q4, [sp, #16]
+    stp q4, q4, [sp, #48]
     ldp x29, x30, [sp], #80
     ret
 
@@ -2531,7 +2555,16 @@ pe_chacha20_xor:
     strb w11, [x27, x10]
     add x10, x10, #1
     b 3b
-9:  ldp d14, d15, [sp, #112]
+9:  movi v4.16b, #0
+    stp q4, q4, [sp, #128]
+    stp q4, q4, [sp, #160]
+    stp q4, q4, [sp, #192]
+    stp q4, q4, [sp, #224]
+    stp q4, q4, [sp, #256]
+    stp q4, q4, [sp, #288]
+    stp q4, q4, [sp, #320]
+    stp q4, q4, [sp, #352]
+    ldp d14, d15, [sp, #112]
     ldp d12, d13, [sp, #96]
     ldp d10, d11, [sp, #80]
     ldp d8,  d9,  [sp, #64]
@@ -3349,6 +3382,12 @@ pe_chacha_poly_raw:
 3:  mov x0, x28
 
 .Lcp_done:
+    mov x23, x0
+    add x0, sp, #64
+    mov w1, #0
+    mov x2, #144
+    bl pe_memset
+    mov x0, x23
     ldp x27, x28, [sp, #48]
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
@@ -3431,7 +3470,11 @@ pe_aead_prep:
     cmp x9, #12
     b.ne 9f
     ldr x25, [x19, #56]         // in_len
+    cmp x25, #0
+    b.lt 9f
     ldr x26, [x19, #72]         // out_cap
+    cmp x26, #0
+    b.lt 9f
     ldr x27, [x19, #48]         // in_ptr
     ldr x28, [x19, #64]         // out_ptr
     cbnz x24, 1f

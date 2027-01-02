@@ -340,37 +340,21 @@
     call a64_pop_x2                         # x2 = dstOff
     call a64_pop_x1                         # x1 = dst_cap
     xor edi, edi; call a64_pop              # x0 = dst_ptr
-    # Bounds-check len >= 0, 0 <= dstOff <= dst_cap, len <= dst_cap - dstOff,
-    # 0 <= srcOff <= src_cap, len <= src_cap - srcOff; trap on OOB, else advance ptrs & zero x2 so return = copied count (#65).
-    mov rdi, r12; call a64_set_loc
+    # Issue #65 contract: negative dstOff, srcOff, or len -> return -1 (no trap);
+    # clamp availDst/availSrc, copy overlap-safely via HELPER_NET_COPY_BYTES, return dstOff + copied.
+    WORD_PAIR 0xAA060049, 0xAA050129        # orr x9, x2, x6 ; orr x9, x9, x5
+    mov edi, 0xF100013F; call a64_word_b_lt # cmp x9, #0 ; b.lt .bad
+    mov r13, rax
     WORDS
-    .long 0xF10000BF         # cmp x5, #0
-    .long 0x5400018B         # b.lt +48
-    .long 0xEB01005F         # cmp x2, x1
-    .long 0x54000148         # b.hi +40
-    .long 0xCB020027         # sub x7, x1, x2
-    .long 0xEB0700BF         # cmp x5, x7
-    .long 0x540000E8         # b.hi +28
-    .long 0xEB0400DF         # cmp x6, x4
-    .long 0x540000A8         # b.hi +20
-    .long 0xCB060087         # sub x7, x4, x6
-    .long 0xEB0700BF         # cmp x5, x7
-    .long 0x54000048         # b.hi +8
-    .long 0x14000004         # b +16 (skip trap)
-    .long 0xAA0503E1         # mov x1, x5
-    .long 0xAA0403E2         # mov x2, x4
-    WORDS_END
-    mov r14, qword ptr [rip + g_code_len]
-    mov edi, 0xB400001F; call a64_emit32    # cbz xzr, trap_index
-    mov edi, r14d; mov esi, TRAP_INDEX; call a64_record_trap
-    WORDS
-    .long 0x8B020000         # add x0, x0, x2 (dst_ptr += dstOff)
-    .long 0xCB020021         # sub x1, x1, x2 (dst_cap -= dstOff)
-    .long 0xAA1F03E2         # mov x2, xzr    (dstOff = 0 -> returns copied count)
+    .long 0xEB060084         # subs x4, x4, x6 (src_cap - srcOff)
+    .long 0x9A9F8084         # csel x4, x4, xzr, hi (availSrc = max(0, src_cap - srcOff))
     .long 0x8B060063         # add x3, x3, x6 (src_ptr += srcOff)
-    .long 0xCB060084         # sub x4, x4, x6 (src_cap -= srcOff)
     WORDS_END
     mov edi, HELPER_NET_COPY_BYTES; mov esi, HBIT2_NET_COPY_BYTES; call a64_emit_bl_helper2
+    call a64_emit_b_ph; mov r14, rax
+    mov edi, r13d; call a64_patch_b19_here
+    mov edi, 0x92800000; call a64_emit32    # mov x0, #-1
+    mov edi, r14d; call a64_patch_b26_here
     jmp .Lae_ret
 
 .Lac_net_find_hdr:
@@ -847,9 +831,9 @@
     pop r12; pop rbx; ret
 .Lalub_subslice:
     mov rbx, rdi
-    mov edi, 0xA9BF0FE2; call a64_emit32    # stp x2, x3, [sp, #-16]!
+    WORD_PAIR 0xA9BE0FE2, 0xF9000BE4        # stp x2, x3, [sp, #-32]! ; str x4, [sp, #16]
     mov rdi, rbx; xor esi, esi; mov edx, 1; call a64_emit_subslice_pair
-    mov edi, 0xA8C10FE2; call a64_emit32    # ldp x2, x3, [sp], #16
+    WORD_PAIR 0xF9400BE4, 0xA8C20FE2        # ldr x4, [sp, #16] ; ldp x2, x3, [sp], #32
     pop r12; pop rbx; ret
 .Lalub_arr:
     push rcx

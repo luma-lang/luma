@@ -151,7 +151,7 @@ import { join, basename, dirname, ext } from "path";
   It returns an address in the string arena. A zero size requests one byte.
   Negative sizes and sizes above `i64.MAX - 15` trigger a bounds error before
   the allocator rounds the size up to a multiple of 16.
-- `"net"` (Linux x86_64/ARM64, FreeBSD x86_64/ARM64, macOS ARM64/x86_64, Windows x86_64 WinSock2): `tcpListen(port)` / `tcpListen(ip, port)` -> `i64`, `tcpAccept(srvFd)` -> `i64`, `tcpConnect(ip, port)` -> `i64`, `send(fd, data: str)` -> `i64`, `recv(fd, maxBytes)` -> `str`, `recvBytes(fd, buf: u8[])` -> `i64`, `waitReadable(fd, timeoutMs)` -> `i64`, `close(fd)` -> `i64`, `udpBind(port)` / `udpBind(ip, port)` -> `i64`, `udpSendTo(fd, ip, port, msg)` -> `i64`, `udpRecv(fd, maxBytes)` -> `str`. On Linux (x86_64/ARM64), FreeBSD (via `kqueue`), and macOS (via `kqueue`), also provides non-blocking `epoll*` event loop APIs: `setNonBlocking(fd): i64`, `epollCreate(): i64`, `epollAdd(ep, fd, events): i64`, `epollMod(ep, fd, events): i64`, `epollDel(ep, fd): i64`, `epollWait(ep, outFds: i64[], timeoutMs): i64`.
+- `"net"` (Linux x86_64/ARM64, FreeBSD x86_64/ARM64, macOS ARM64/x86_64, Windows x86_64 WinSock2): `tcpListen(port)` / `tcpListen(ip, port)` -> `i64`, `tcpAccept(srvFd)` -> `i64`, `tcpConnect(ip, port)` -> `i64`, `send(fd, data: str)` -> `i64`, `recv(fd, maxBytes)` -> `str`, `recvBytes(fd, buf: u8[])` -> `i64`, `copyBytes(dst: u8[], dstOff: i64, src: readonly u8[], len: i64)` -> `i64`, `copyRange(dst: u8[], dstOff: i64, src: readonly u8[], srcOff: i64, len: i64)` -> `i64`, `waitReadable(fd, timeoutMs)` -> `i64`, `close(fd)` -> `i64`, `udpBind(port)` / `udpBind(ip, port)` -> `i64`, `udpSendTo(fd, ip, port, msg)` -> `i64`, `udpRecv(fd, maxBytes)` -> `str`. On Linux (x86_64/ARM64), FreeBSD (via `kqueue`), and macOS (via `kqueue`), also provides non-blocking `epoll*` event loop APIs: `setNonBlocking(fd): i64`, `epollCreate(): i64`, `epollAdd(ep, fd, events): i64`, `epollMod(ep, fd, events): i64`, `epollDel(ep, fd): i64`, `epollWait(ep, outFds: i64[], timeoutMs): i64`.
 - `"sync"` (Linux, FreeBSD, macOS, and Windows x86_64/ARM64): `spawn(workerFn, arg: i64): i64` (compile-time checked `(i64) -> i64` OS thread; returns `0` if thread creation fails; every non-zero handle must be joined with `join(handle)` to reclaim thread resources), `join(handle: i64): i64`, `atomicNew(init: i64): i64`, `atomicLoad(a): i64`, `atomicStore(a, val)`, `atomicAdd(a, delta): i64`, `atomicCas(a, expected, desired): bool`, `atomicFree(a)`, `mutexNew(): i64`, `mutexLock(m)`, `mutexUnlock(m)`, `mutexFree(m)`, `chanNew(cap: i64): i64`, `chanSend(ch, val): bool`, `chanRecv(ch): i64?`, `chanClose(ch)`, `chanFree(ch)`.
 - `"path"`: `join(a: str, b: str): str`, `basename(p: str): str`, `dirname(p: str): str`, `ext(p: str): str`. Operations follow Node `path.posix` semantics: `dirname` strips trailing slashes and returns everything before the last remaining `/` (or `"."` if none, `"/"` for root), preserving internal repeated slashes rather than collapsing them as POSIX `dirname` does (for example, `path.dirname("a//b")` -> `"a/"`, `path.dirname("a///b")` -> `"a//"`, `path.dirname("/usr//lib")` -> `"/usr/"`, `path.dirname("///a")` -> `"//"`). `basename` strips trailing slashes and returns the final component; `ext` returns the suffix from the last `.` in the basename (excluding leading `.` dotfiles and `".."`); `join(a, b)` joins two POSIX segments with `"/"` (returning `b` when `b` starts with `"/"` or `a` is empty, returning `a` when `b` is empty, and stripping redundant trailing slashes from `a`).
 
@@ -190,6 +190,15 @@ An empty buffer always returns zero without reading. Errors, including
 a nonblocking socket with no data, return a negative number. The
 `--tcp-spin` setting applies only to `net.recv`.
 
+`net.copyBytes(dst, dstOff, src, len)` and
+`net.copyRange(dst, dstOff, src, srcOff, len)` copy raw bytes into a mutable
+destination buffer, clamping short copies to the available destination and
+source lengths and handling overlapping ranges safely (`memmove` semantics).
+Both return `dstOff + copied`, so `result == dstOff + len` checks for a
+complete copy (offsets at or past buffer end clamp `copied` to `0` and return
+`dstOff`). Negative offsets or a negative `len` in `net.copyRange` return `-1`
+without trapping.
+
 `net.waitReadable(fd, timeoutMs): i64` waits for a socket or listener.
 It returns 1 when a read or accept can proceed, 0 on timeout and a
 negative value on failure. A peer close can also signal readiness.
@@ -205,6 +214,12 @@ limit is 1 through 4096. The length still stops at the first NUL, even
 if the call read more bytes. The full compiler's optional
 [`--tcp-spin N` or `--tcp-spin auto`](cli.md) setting changes how a standalone Linux x86_64
 program waits for TCP data. It does not set a timeout or combine reads.
+
+In `net.epollAdd(ep, fd, events)`, an `events` mask of `0` defaults to `1`
+(`EPOLLIN`, read readiness). In `net.epollMod(ep, fd, events)`, the mask is
+passed unchanged, so `0` disables read and write readiness notifications
+without removing the descriptor from the epoll set; call `net.epollMod` again
+with a nonzero mask such as `1` to resume notifications.
 
 The Linux [epoll example](../../../examples/http_epoll/) accepts one
 request at a time by default. Run

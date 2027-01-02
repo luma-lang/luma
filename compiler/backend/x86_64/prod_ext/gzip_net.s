@@ -1262,10 +1262,14 @@ xpe_bind6:
     jmp .Lxpe_ret
 
 .Lxpe_op_net_udp_send6:
+    mov rax, qword ptr [r12+32]
+    test rax, rax; js .Lxpe_ret_neg1
     sub rsp, 48
     mov rdi, qword ptr [r12+48]; mov esi, 28; mov rdx, rsp; call xpe_dns_query; test eax, eax; jz 9f
     lea rdi, [rsp+16]; mov rsi, rsp; mov edx, dword ptr [r12+64]; call xpe_make_sa6
-    mov rdi, qword ptr [r12+0]; mov rsi, qword ptr [r12+16]; mov rdx, qword ptr [r12+32]
+    mov rdi, qword ptr [r12+0]; mov rsi, qword ptr [r12+16]
+    mov rdx, qword ptr [r12+32]; mov rcx, qword ptr [r12+24]
+    cmp rdx, rcx; cmova rdx, rcx
     xor r10d, r10d; lea r8, [rsp+16]; mov r9d, 28; mov eax, 44; mov ecx, 133; call xpe_syscall6
     add rsp, 48; jmp .Lxpe_ret
 9:  add rsp, 48; jmp .Lxpe_ret_neg1

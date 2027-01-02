@@ -2,7 +2,9 @@
 # --- Windows x86_64 WinSock2 ("net") runtime helpers (MS x64 ABI -> ws2_32.dll IAT) ---
 # __win_tcp_listen(rdi=port, rsi=ip_net) -> rax=fd or -1
 .Lwin_tl_start:
-    push rbp; mov rbp, rsp
+    cmp rdi, 65535; jbe 96f
+    mov rax, -1; ret
+96: push rbp; mov rbp, rsp
     push rbx; push r12; push r13
     and rsp, -16
     sub rsp, 512                            # [rsp+64..512)=WSAData (448B >= 408B), [rsp+48..64)=sockaddr_in, [rsp+40]=one
@@ -54,7 +56,9 @@
 .Lwin_ta_end:
 
 .Lwin_tc_start:
-    push rbp; mov rbp, rsp
+    cmp rsi, 65535; jbe 96f
+    mov rax, -1; ret
+96: push rbp; mov rbp, rsp
     push rbx; push r12; push r13
     and rsp, -16
     sub rsp, 512
@@ -160,7 +164,9 @@
 .Lwin_cl_end:
 
 .Lwin_ub_start:
-    push rbp; mov rbp, rsp
+    cmp rdi, 65535; jbe 96f
+    mov rax, -1; ret
+96: push rbp; mov rbp, rsp
     push rbx; push r12; push r13
     and rsp, -16
     sub rsp, 512
@@ -198,7 +204,9 @@
 .Lwin_ub_end:
 
 .Lwin_us_start:
-    push rbp; mov rbp, rsp
+    cmp rdx, 65535; jbe 96f
+    mov rax, -1; ret
+96: push rbp; mov rbp, rsp
     push rbx; push r12; push r13
     and rsp, -16
     sub rsp, 80
@@ -397,29 +405,20 @@ X64_UDP_RAW fbsd, 2
     pop rdx
     pop rsi
     pop rdi
-    xor eax, eax
-    cmp r9, 0
-    jl .Lx64_net_cr_bad
-    cmp rdx, rsi
-    ja .Lx64_net_cr_bad
-    mov r11, rsi
-    sub r11, rdx
-    cmp r9, r11
-    ja .Lx64_net_cr_bad
+    mov rax, rdx
+    or rax, r10
+    or rax, r9
+    js .Lx64_net_cr_neg
     cmp r10, r8
-    ja .Lx64_net_cr_bad
-    mov r11, r8
-    sub r11, r10
-    cmp r9, r11
-    ja .Lx64_net_cr_bad
-    add rdi, rdx
-    sub rsi, rdx
-    xor edx, edx
+    jae .Lx64_net_cr_empty
     add rcx, r10
     sub r8, r10
-    mov eax, 1
-.Lx64_net_cr_bad:
-    test eax, eax
+    jmp .Lx64_net_cr_end
+.Lx64_net_cr_empty:
+    xor r8d, r8d
+    jmp .Lx64_net_cr_end
+.Lx64_net_cr_neg:
+    mov rdx, -1
 .Lx64_net_cr_end:
 
 .Lx64_ru32le:
@@ -1243,6 +1242,12 @@ DEF_X64_NET_HELPERS fbsd, 2
     jbe 44f
     mov ebx, 512
 44:
+    # Ensure total_chunks <= 2^30 so tasks_left fits in signed 32-bit
+    mov rax, qword ptr [rsp + 40]
+    shr rax, 30
+    inc rax
+    cmp rbx, rax
+    cmovb rbx, rax
     # total_chunks = (N - 1) / chunk_size + 1 (overflow-safe even for N == 2^64-1, #218)
     mov rax, qword ptr [rsp + 40]
     dec rax
