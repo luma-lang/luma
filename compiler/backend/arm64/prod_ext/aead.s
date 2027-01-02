@@ -1033,6 +1033,13 @@ pe_aes_gcm_raw:
 
     // Save updated g_acc back to [sp_orig+400] = [sp+656] and restore d8..d15!
     str q24, [sp, #656]
+    movi v7.16b, #0
+    stp q7, q7, [sp, #64]
+    stp q7, q7, [sp, #96]
+    stp q7, q7, [sp, #128]
+    stp q7, q7, [sp, #160]
+    stp q7, q7, [sp, #192]
+    stp q7, q7, [sp, #224]
     ldp d8,  d9,  [sp, #0]
     ldp d10, d11, [sp, #16]
     ldp d12, d13, [sp, #32]
@@ -1243,6 +1250,12 @@ pe_aes_gcm_raw:
 5:  ldr x0, [sp, #456]
 
 .Lgcm_done:
+    mov x23, x0
+    add x0, sp, #64
+    mov w1, #0
+    mov x2, #368
+    bl pe_memset
+    mov x0, x23
     ldp x27, x28, [sp, #48]
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
@@ -1317,6 +1330,10 @@ pe_aes_cbc:
 
 .Lcbc_done:
     str q16, [x23]
+    add x0, sp, #64
+    mov w1, #0
+    mov x2, #240
+    bl pe_memset
     ldp x27, x28, [sp, #48]
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
@@ -1356,19 +1373,19 @@ pe_chacha20_block:
     rev32 v3.8h, v3.8h
     add v2.4s, v2.4s, v3.4s
     eor v1.16b, v1.16b, v2.16b
-    shl v8.4s, v1.4s, #12
-    usra v8.4s, v1.4s, #20
-    mov v1.16b, v8.16b
+    shl v24.4s, v1.4s, #12
+    usra v24.4s, v1.4s, #20
+    mov v1.16b, v24.16b
     add v0.4s, v0.4s, v1.4s
     eor v3.16b, v3.16b, v0.16b
-    shl v8.4s, v3.4s, #8
-    usra v8.4s, v3.4s, #24
-    mov v3.16b, v8.16b
+    shl v24.4s, v3.4s, #8
+    usra v24.4s, v3.4s, #24
+    mov v3.16b, v24.16b
     add v2.4s, v2.4s, v3.4s
     eor v1.16b, v1.16b, v2.16b
-    shl v8.4s, v1.4s, #7
-    usra v8.4s, v1.4s, #25
-    mov v1.16b, v8.16b
+    shl v24.4s, v1.4s, #7
+    usra v24.4s, v1.4s, #25
+    mov v1.16b, v24.16b
     // Diagonalize rows: v1<<<1, v2<<<2, v3<<<3 (byte ext by 4, 8, 12)
     ext v1.16b, v1.16b, v1.16b, #4
     ext v2.16b, v2.16b, v2.16b, #8
@@ -1379,19 +1396,19 @@ pe_chacha20_block:
     rev32 v3.8h, v3.8h
     add v2.4s, v2.4s, v3.4s
     eor v1.16b, v1.16b, v2.16b
-    shl v8.4s, v1.4s, #12
-    usra v8.4s, v1.4s, #20
-    mov v1.16b, v8.16b
+    shl v24.4s, v1.4s, #12
+    usra v24.4s, v1.4s, #20
+    mov v1.16b, v24.16b
     add v0.4s, v0.4s, v1.4s
     eor v3.16b, v3.16b, v0.16b
-    shl v8.4s, v3.4s, #8
-    usra v8.4s, v3.4s, #24
-    mov v3.16b, v8.16b
+    shl v24.4s, v3.4s, #8
+    usra v24.4s, v3.4s, #24
+    mov v3.16b, v24.16b
     add v2.4s, v2.4s, v3.4s
     eor v1.16b, v1.16b, v2.16b
-    shl v8.4s, v1.4s, #7
-    usra v8.4s, v1.4s, #25
-    mov v1.16b, v8.16b
+    shl v24.4s, v1.4s, #7
+    usra v24.4s, v1.4s, #25
+    mov v1.16b, v24.16b
     // Un-diagonalize rows: v1<<<3 (12), v2<<<2 (8), v3<<<1 (4)
     ext v1.16b, v1.16b, v1.16b, #12
     ext v2.16b, v2.16b, v2.16b, #8
@@ -1405,6 +1422,9 @@ pe_chacha20_block:
     add v3.4s, v3.4s, v7.4s
     stp q0, q1, [x3]
     stp q2, q3, [x3, #32]
+    movi v4.16b, #0
+    stp q4, q4, [sp, #16]
+    stp q4, q4, [sp, #48]
     ldp x29, x30, [sp], #144
     ret
 
@@ -1731,7 +1751,10 @@ pe_chacha20_xor:
     strb w11, [x27, x10]
     add x10, x10, #1
     b 3b
-9:  ldp d14, d15, [sp, #112]
+9:  movi v4.16b, #0
+    stp q4, q4, [sp, #128]
+    stp q4, q4, [sp, #160]
+    ldp d14, d15, [sp, #112]
     ldp d12, d13, [sp, #96]
     ldp d10, d11, [sp, #80]
     ldp d8,  d9,  [sp, #64]
@@ -2771,6 +2794,12 @@ pe_chacha_poly_raw:
     mov x0, x28
 
 .Lcp_done:
+    mov x23, x0
+    add x0, sp, #64
+    mov w1, #0
+    mov x2, #144
+    bl pe_memset
+    mov x0, x23
     ldp x27, x28, [sp, #48]
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
