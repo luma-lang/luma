@@ -56,6 +56,7 @@
     test dword ptr [rax + FN_OFF_FLAGS], FLAG_FN_SRET
     jz 1f
     push rax
+    mov edi, dword ptr [r12 + NODE_OFF_D]; call rv_emit_drop_var
     mov edi, dword ptr [r12 + NODE_OFF_D]; mov esi, RV_A0; call rv_lea_var
     call rv_push_a0
     pop rax
@@ -329,6 +330,8 @@
     shr eax, 16
     cmp eax, TY_OPT_BASE; jb .Lrve_unsupported
     cmp eax, TY_FN_BASE; jae .Lrve_unsupported
+    mov edi, eax; call rv_ty_owns_col
+    test eax, eax; jnz .Lrve_unsupported
     jmp .Lrvc_sb_new
 1:  # Set keys use integer or string equality.
     shr eax, 16
@@ -340,11 +343,8 @@
 .Lrvc_sb_new:
     cmp dword ptr [r12 + NODE_OFF_D], -1; je .Lrve_unsupported
     mov edi, dword ptr [r12 + NODE_OFF_D]; mov esi, RV_A0; call rv_lea_var
-    WORDS
-    RV64_SD RV_ZERO, RV_A0, 0
-    RV64_SD RV_ZERO, RV_A0, 8
-    RV64_SD RV_ZERO, RV_A0, 16
-    WORDS_END
+    mov edi, HELPER_VEC_FREE; call rv_emit_call_helper
+    mov edi, dword ptr [r12 + NODE_OFF_D]; mov esi, RV_A0; call rv_lea_var
     jmp .Lrve_ret
 
 .Lrvc_sleep_ms:
