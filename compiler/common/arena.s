@@ -853,6 +853,8 @@ fatal_error:
 # str_pool_alloc(rdi=len) -> rax (ptr into g_str_pool)
 .global str_pool_alloc
 str_pool_alloc:
+    cmp rdi, STR_POOL_CAP
+    jae .Lna_full
     mov rcx, qword ptr [rip + g_str_pool_len]
     mov rdx, STR_POOL_CAP
     sub rdx, rcx
@@ -862,6 +864,8 @@ str_pool_alloc:
     add rax, rcx
     add rcx, rdi
     inc rcx                 # keep space for trailing NUL
+    cmp rcx, STR_POOL_CAP
+    ja .Lna_full
     mov qword ptr [rip + g_str_pool_len], rcx
     ret
 

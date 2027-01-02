@@ -267,6 +267,11 @@ if python3 "$ROOT/tests/regressions/cpu_features.py" "$LUMA"; then
 else
     fail "Crypto needs instructions that some ARM64 processors lack"
 fi
+if python3 "$ROOT/tests/regressions/table_limits.py" "$LUMA"; then
+    ok "Token, AST node, and string pool limits stop cleanly with a named error"
+else
+    fail "Token, AST node, and string pool limits"
+fi
 if python3 "$ROOT/tests/regressions/code_buffer_limit.py" "$LUMA"; then
     ok "Code and rodata buffer limits fail cleanly without writing an output file"
 else
