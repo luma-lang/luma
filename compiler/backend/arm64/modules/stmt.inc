@@ -1949,21 +1949,10 @@ a64_guard_vec_sum_loop:
     cmp dword ptr [rbp - 48], 0; je 1f
     call a64_rewind_loop_strings
 1:  call a64_safe_str_set
-    # Push constant range [lo, hi] onto BCE stack if start is NODE_INT
-    xor r15d, r15d
-    mov rax, qword ptr [r12 + NODE_OFF_A]
-    cmp rax, -1; je 19f
-    shl rax, NODE_SHIFT; add rax, qword ptr [rip + g_nodes]
-    cmp dword ptr [rax + NODE_OFF_KIND], NODE_INT; jne 19f
-    mov rsi, qword ptr [rax + NODE_OFF_A]
-    mov rdx, qword ptr [rsp + 8]            # end_imm
-    test dword ptr [r12 + NODE_OFF_EXTRA], 1
-    jnz 18f
-    dec rdx
-18: mov edi, dword ptr [r12 + NODE_OFF_SYM]
+    # Push constant range [lo, hi] onto BCE stack if immutable `for (const i of lo..[=]hi)`
+    mov rdi, r12
     call a64_fr_push
-    mov r15d, 1
-19: push r15
+    push rax
     mov rdi, qword ptr [r12 + NODE_OFF_C]
     call a64_emit_block
     pop r15
@@ -2039,23 +2028,10 @@ a64_guard_vec_sum_loop:
     cmp dword ptr [rbp - 48], 0; je 1f
     call a64_rewind_loop_strings
 1:  call a64_safe_str_set
-    # Push constant range [lo, hi] onto BCE stack if both start & end are NODE_INT (e.g. 0..32768!)
-    xor r15d, r15d
-    mov rax, qword ptr [r12 + NODE_OFF_A]; cmp rax, -1; je 29f
-    shl rax, NODE_SHIFT; add rax, qword ptr [rip + g_nodes]
-    cmp dword ptr [rax + NODE_OFF_KIND], NODE_INT; jne 29f
-    mov rsi, qword ptr [rax + NODE_OFF_A]
-    mov rax, qword ptr [r12 + NODE_OFF_B]; cmp rax, -1; je 29f
-    shl rax, NODE_SHIFT; add rax, qword ptr [rip + g_nodes]
-    cmp dword ptr [rax + NODE_OFF_KIND], NODE_INT; jne 29f
-    mov rdx, qword ptr [rax + NODE_OFF_A]
-    test dword ptr [r12 + NODE_OFF_EXTRA], 1
-    jnz 28f
-    dec rdx
-28: mov edi, dword ptr [r12 + NODE_OFF_SYM]
+    # Push constant range [lo, hi] onto BCE stack if immutable `for (const i of lo..[=]hi)`
+    mov rdi, r12
     call a64_fr_push
-    mov r15d, 1
-29: push r15
+    push rax
     mov rdi, qword ptr [r12 + NODE_OFF_C]
     call a64_emit_block
     pop r15
@@ -2740,10 +2716,11 @@ a64_emit_switch:
     push r13
     push r14
     push r15
-    sub rsp, 552
-    # [rsp+0..511]=u32 end_offs[128], [rsp+512]=end_cnt, [rsp+520]=is_tagged_enum, [rsp+528]=skip_off
+    sub rsp, 24
+    # [rsp+0]=pending end branch head (zero ends the chain),
+    # [rsp+8]=is_tagged_enum, [rsp+16]=skip_off
     mov r12, rdi
-    mov qword ptr [rsp + 512], 0
+    mov qword ptr [rsp + 0], 0
 
     call a64_expr_a
     mov edi, dword ptr [r12 + NODE_OFF_SYM]
@@ -2755,7 +2732,7 @@ a64_emit_switch:
     xor ecx, ecx
     test eax, eax
     setnz cl
-    mov qword ptr [rsp + 520], rcx
+    mov qword ptr [rsp + 8], rcx
 
     mov r14, qword ptr [r12 + NODE_OFF_B]
 .Lasw_loop:
@@ -2768,7 +2745,7 @@ a64_emit_switch:
     mov edi, dword ptr [r12 + NODE_OFF_SYM]
     xor esi, esi
     call a64_load_var                       # x0 = scrut value or ptr
-    cmp qword ptr [rsp + 520], 0
+    cmp qword ptr [rsp + 8], 0
     je .Lasw_val
     mov edi, 0xF9400000; call a64_emit32    # ldr x0, [x0] (tag)
 .Lasw_val:
@@ -2785,10 +2762,10 @@ a64_emit_switch:
     mov edi, 1
     call a64_mov_imm64                      # x1 = expected
     mov edi, 0xEB01001F; call a64_word_b_ne    # cmp x0, x1 ; b.ne next_case
-    mov qword ptr [rsp + 528], rax
+    mov qword ptr [rsp + 16], rax
 
     # Destructure payload bindings for tagged enums
-    cmp qword ptr [rsp + 520], 0
+    cmp qword ptr [rsp + 8], 0
     je .Lasw_body
     mov rbx, qword ptr [r15 + NODE_OFF_B]
     mov r13d, 1                             # slot index 1..4 (offset = slot * 8)
@@ -2840,13 +2817,12 @@ a64_emit_switch:
 .Lasw_body:
     mov rdi, qword ptr [r15 + NODE_OFF_C]
     call .Lasw_emit_arm
-    call a64_emit_b_ph                      # b switch_end
-    mov rcx, qword ptr [rsp + 512]
-    cmp rcx, 128
-    jae 1f
-    mov dword ptr [rsp + rcx * 4], eax
-    inc qword ptr [rsp + 512]
-1:  mov edi, dword ptr [rsp + 528]
+    # Link pending end branches through the word reserved for each B.
+    mov eax, dword ptr [rip + g_code_len]
+    mov edi, dword ptr [rsp + 0]
+    mov dword ptr [rsp + 0], eax
+    call a64_emit32
+    mov edi, dword ptr [rsp + 16]
     call a64_patch_b19_here
 
     movsxd r14, dword ptr [r15 + NODE_OFF_NEXT]
@@ -2859,16 +2835,20 @@ a64_emit_switch:
     call .Lasw_emit_arm
 
 .Lasw_patch:
+    # Restore each branch opcode before patching its displacement.
     mov r13, qword ptr [rip + g_code_len]
-    xor rbx, rbx
+    mov r14, qword ptr [rip + g_code_buf]
+    mov ebx, dword ptr [rsp + 0]
+    test ebx, ebx
+    jz .Lasw_done
 .Lasw_ploop:
-    cmp rbx, qword ptr [rsp + 512]
-    jae .Lasw_done
-    mov edi, dword ptr [rsp + rbx * 4]
+    mov edi, ebx
+    mov ebx, dword ptr [r14 + rdi]
+    mov dword ptr [r14 + rdi], 0x14000000
     mov rsi, r13
     call a64_patch_b26
-    inc rbx
-    jmp .Lasw_ploop
+    test ebx, ebx
+    jnz .Lasw_ploop
 
 .Lasw_done:
     cmp dword ptr [r12 + NODE_OFF_KIND], NODE_MATCH
@@ -2880,7 +2860,7 @@ a64_emit_switch:
     mov edi, dword ptr [r12 + NODE_OFF_D]
     xor esi, esi
     call a64_lea_var
-9:  add rsp, 552
+9:  add rsp, 24
     pop r15
     pop r14
     pop r13
