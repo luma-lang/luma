@@ -277,6 +277,11 @@ if python3 "$ROOT/tests/cli/digest_lengths.py" "$LUMA"; then
 else
     fail "SHA-1 or Base64 is wrong for some length"
 fi
+if python3 "$ROOT/tests/regressions/struct_size_limit.py" "$LUMA"; then
+    ok "Structs and generic structs enforce the 6 MiB size limit"
+else
+    fail "Structs and generic structs enforce the 6 MiB size limit"
+fi
 if python3 "$ROOT/tests/regressions/limits.py" "$LUMA"; then
     ok "Very large and very deep programs run or give a named error"
 else
