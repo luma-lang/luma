@@ -1619,8 +1619,12 @@ run_one_test_file:
     mov rdi, rbx
     mov rsi, qword ptr [rip + g_out_buf]
     mov rdx, r9
+.if (HOST_FREEBSD == 0) && (HOST_WIN64 == 0)
+    call fmt_replace_source
+.else
     mov ecx, 0644
     call write_entire_file
+.endif
     test rax, rax
     jns .Lcf_next_file
     lea rsi, [rip + .Lfmt_write_err]
@@ -2947,9 +2951,11 @@ list_dir_lm_files:
     test eax, eax
     jnz .Lldlf_fail_cleanup
 
+    test eax, eax
+    jnz .Lldlf_fail_cleanup
     lea rdi, [rip + m_test_list_path]
     lea rsi, [rip + m_test_list_buf]
-    mov edx, 65535
+    mov edx, 65536                # read_entire_file reserves one byte for NUL
     call read_entire_file
     mov r13, rax
     lea rdi, [rip + m_test_list_path]
@@ -2994,6 +3000,7 @@ list_dir_lm_files:
 .else
     lea rsi, [rip + m_test_list_buf]
     call win64_list_lm_files
+.endif
     test rax, rax
     jns 1f
     mov edi, STDERR_FD
@@ -3001,7 +3008,6 @@ list_dir_lm_files:
     call write_cstr
     jmp .Lexit_fail
 1:  ret
-.endif
 
 .if .Lcan_package
 # create_private_tmp_dir(rdi=out_buf) -> eax (0 ok, -1 err)

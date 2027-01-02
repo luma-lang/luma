@@ -21,7 +21,6 @@ a64_hot_cnt:        .quad 0                     # candidate count in a64_hot_var
 a64_hot_vars:       .space A64_REG_VARS * 4     # top A64_REG_VARS hottest scalar var_ids
 .p2align 3
 a64_fn_is_leaf:     .quad 0                     # 1 if function makes zero calls
-a64_fn_has_ext:     .quad 0                     # 1 if function calls extern or target is Windows/UEFI
 a64_used_int_mask:  .quad 0                     # bits 0..9 => x19..x28
 a64_used_fp_mask:   .quad 0                     # bits 0..7 => d8..d15
 a64_save_bytes:     .quad 0                     # bytes pushed by callee-saved stp pairs
@@ -740,12 +739,6 @@ a64_scan_node:
     CASE ebx, BUILTIN_MEM_WRITE32, .Lasn_call_args
     SWITCH_END
     mov qword ptr [rip + a64_fn_is_leaf], 0
-    cmp rbx, qword ptr [rip + g_fn_count]
-    jae .Lasn_call_args
-    mov rax, rbx; shl rax, FN_SHIFT; add rax, qword ptr [rip + g_fns]
-    test dword ptr [rax + FN_OFF_FLAGS], FLAG_EXTERN
-    jz .Lasn_call_args
-    mov qword ptr [rip + a64_fn_has_ext], 1
 .Lasn_call_args:
     mov rdi, qword ptr [r12 + NODE_OFF_A]
     mov esi, r13d
@@ -1053,7 +1046,6 @@ a64_analyze_fn:
     mov qword ptr [rip + a64_fn_is_leaf], 1
     mov qword ptr [rip + a64_has_frame], 0
     mov qword ptr [rip + a64_has_spill_params], 0
-    mov qword ptr [rip + a64_fn_has_ext], 0
     mov qword ptr [rip + a64_used_int_mask], 0
     mov qword ptr [rip + a64_used_fp_mask], 0
     mov qword ptr [rip + a64_cur_fn_has_drop], 0
@@ -1061,13 +1053,6 @@ a64_analyze_fn:
     mov rdi, r12
     call a64_detect_nrvo
     mov qword ptr [rip + a64_nrvo_var], rax
-    cmp qword ptr [rip + g_target], TARGET_UEFI_ARM64
-    je .Laaf_ext
-    cmp qword ptr [rip + g_target], TARGET_WINDOWS_ARM64
-    jne .Laaf_chk_drop
-.Laaf_ext:
-    mov qword ptr [rip + a64_fn_has_ext], 1
-.Laaf_chk_drop:
     # A generated clone on return also needs a saved link register.
     movzx eax, byte ptr [r12 + FN_OFF_RET_TYPE]
     sub eax, TY_SB
@@ -1255,6 +1240,7 @@ a64_analyze_fn:
     # runtime blobs and transitive C calls may clobber caller-saved d16..d31.
     cmp qword ptr [rip + a64_fn_is_leaf], 0
     jne .Laaf_fp_leaf
+    # Runtime helpers and indirect calls can clobber d16..d31.
     lea r14, [rip + .La64_fp_pool_std]
     mov r15d, 8                             # d8..d15 (strict AAPCS64 callee-saved)
     jmp .Laaf_fp_loop_init
@@ -2457,8 +2443,8 @@ a64_emit_branch_false:
 
 SEC_RODATA
 .La64_fp_pool_leaf:
-    .byte 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
-    .byte 8, 9, 10, 11, 12, 13, 14, 15
+    .byte 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+    .byte 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
 .La64_fp_pool_std:
     .byte 8, 9, 10, 11, 12, 13, 14, 15
 .La64_int_pool_leaf:

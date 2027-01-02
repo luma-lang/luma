@@ -2853,11 +2853,12 @@ a64_emit_switch:
     push r13
     push r14
     push r15
-    sub rsp, 56
-    # [rbp-48]=end_head (intrusive B-placeholder chain; 0 = empty), [rbp-56]=is_tagged_enum, [rbp-64]=skip_off,
+    sub rsp, 88
+    # Link pending exits through their placeholder words until the join is known.
+    # [rbp-48]=end_head, [rbp-56]=is_tagged_enum, [rbp-64]=skip_off,
     # [rbp-72]=jt_tbl_off (-1 if linear), [rbp-80]=jt_min, [rbp-88]=jt_span, [rbp-96]=jt_def_ph
     mov r12, rdi
-    mov qword ptr [rbp - 48], 0
+    mov dword ptr [rbp - 48], -1
     mov qword ptr [rbp - 72], -1
 
     call a64_expr_a
@@ -3070,10 +3071,10 @@ a64_emit_switch:
     call a64_block_ends_in_exit
     test eax, eax
     jnz 1f
-0:  mov rax, qword ptr [rip + g_code_len]
-    mov edi, dword ptr [rbp - 48]
-    mov qword ptr [rbp - 48], rax
-    call a64_emit32                         # placeholder word stores prev end_head; restored to B at .Lasw_patch
+0:  mov edi, dword ptr [rbp - 48]
+    mov eax, dword ptr [rip + g_code_len]
+    mov dword ptr [rbp - 48], eax
+    call a64_emit32
 1:  cmp qword ptr [rbp - 72], -1
     jne 2f
     mov edi, dword ptr [rbp - 64]
@@ -3109,16 +3110,15 @@ a64_emit_switch:
     mov r13, qword ptr [rip + g_code_len]
     mov r14, qword ptr [rip + g_code_buf]
     mov ebx, dword ptr [rbp - 48]
-    test ebx, ebx
-    jz .Lasw_done
 .Lasw_ploop:
+    cmp ebx, -1
+    je .Lasw_done
     mov edi, ebx
     mov ebx, dword ptr [r14 + rdi]
-    mov dword ptr [r14 + rdi], 0x14000000
+    mov dword ptr [r14 + rdi], 0x14000000   # b switch_end
     mov rsi, r13
     call a64_patch_b26
-    test ebx, ebx
-    jnz .Lasw_ploop
+    jmp .Lasw_ploop
 
 .Lasw_done:
     cmp dword ptr [r12 + NODE_OFF_KIND], NODE_SWITCH
@@ -3143,7 +3143,7 @@ a64_emit_switch:
     mov edi, dword ptr [r12 + NODE_OFF_D]
     xor esi, esi
     call a64_lea_var
-9:  add rsp, 56
+9:  add rsp, 88
     pop r15
     pop r14
     pop r13

@@ -517,11 +517,12 @@ cg_emit_switch:
     push r13
     push r14
     push r15
-    sub rsp, 72
-    # [rbp-48]=end_head (intrusive rel32 chain; 0 = empty), [rbp-56]=is_tagged_enum, [rbp-64]=saved cg_fact_n, [rbp-72]=skip_off,
+    sub rsp, 88
+    # Link pending exits through their placeholder words until the join is known.
+    # [rbp-48]=end_head, [rbp-56]=is_tagged_enum, [rbp-64]=saved cg_fact_n, [rbp-72]=skip_off,
     # [rbp-80]=jt_tbl_off (-1 if linear), [rbp-88]=jt_min, [rbp-96]=jt_span, [rbp-104]=jt_def_ph
     mov r12, rdi
-    mov qword ptr [rbp - 48], 0
+    mov dword ptr [rbp - 48], -1
     mov qword ptr [rbp - 80], -1
 
     call cg_expr_a
@@ -750,11 +751,10 @@ cg_emit_switch:
     test eax, eax
     jnz .Lcsw_after_end_jmp
 .Lcsw_emit_end_jmp:
-    # jmp switch_end (E9 <rel32>); link rel32 offset into [rbp - 48]
     call emit_jmp_op
-    mov rax, qword ptr [rip + g_code_len]
     mov edi, dword ptr [rbp - 48]
-    mov qword ptr [rbp - 48], rax
+    mov eax, dword ptr [rip + g_code_len]
+    mov dword ptr [rbp - 48], eax
     call emit_u32
 .Lcsw_after_end_jmp:
 
@@ -802,10 +802,19 @@ cg_emit_switch:
     call cg_bchk_clear
 
 .Lcsw_patch_ends:
-    mov edi, dword ptr [rbp - 48]
-    test edi, edi
-    jz .Lcsw_done
-    call cg_patch_guard
+    mov r13, qword ptr [rip + g_code_len]
+    mov r14, qword ptr [rip + g_code_buf]
+    mov edx, dword ptr [rbp - 48]
+.Lcsw_pe_loop:
+    cmp edx, -1
+    je .Lcsw_done
+    mov rax, r13
+    sub rax, rdx
+    sub rax, 4
+    mov ecx, dword ptr [r14 + rdx]
+    mov dword ptr [r14 + rdx], eax
+    mov edx, ecx
+    jmp .Lcsw_pe_loop
 
 .Lcsw_done:
     cmp dword ptr [r12 + NODE_OFF_KIND], NODE_SWITCH
@@ -854,7 +863,7 @@ cg_emit_switch:
     mov esi, eax
     xor edi, edi
     call cg_emit_lea_rbp                    # rax = &result_slot
-4:  add rsp, 72
+4:  add rsp, 88
     pop r15
     pop r14
     pop r13

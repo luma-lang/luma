@@ -874,6 +874,22 @@ own_check_exit_async:
     leave
     ret
 
+# A replacement task cannot release borrows held by its predecessor.
+# edi = destination task, esi = replacement token
+own_check_task_replacement:
+    mov rcx, qword ptr [rip + own_nvars]
+    cmp rdi, rcx; jae 2f
+    lea edx, [edi + 1]
+    lea r8, [rip + own_async_task]
+    xor eax, eax
+1:  cmp rax, rcx; jae 2f
+    cmp word ptr [r8 + rax * 2], dx
+    je 3f
+    inc rax
+    jmp 1b
+2:  ret
+3:  mov edi, eax
+    jmp own_check_mut_async
 # own_check_reassign_task(edi=lhs_vid, esi=assign_tok, rdx=rhs_node_idx):
 # Report E0205 if reassigning a Future<T> variable that still holds active async borrows.
 own_check_reassign_task:
@@ -1219,6 +1235,7 @@ own_builtin_arg_kind:
     cmp edi, BUILTIN_NET_SEND_BYTES;     je .Lbak_sh1
     cmp edi, BUILTIN_FS_WRITE;           je .Lbak_sh1
     cmp edi, BUILTIN_FS_WRITE_BYTES;     je .Lbak_sh1
+    cmp edi, BUILTIN_FS_REPLACE_BYTES;  je .Lbak_sh1
     cmp edi, BUILTIN_FS_WRITE_EXEC;      je .Lbak_sh1
     cmp edi, BUILTIN_NET_FIND_HDR;       je .Lbak_sh0
     cmp edi, BUILTIN_NET_READ_U32BE;     je .Lbak_sh0
@@ -1803,6 +1820,11 @@ own_check_call_node:
     test dword ptr [r12 + NODE_OFF_FLAGS], FLAG_FN_ASYNC
     jnz .Lccn_done                          # fused `await asyncFn(...)` -> synchronous!
     mov r15, qword ptr [rsp + OWN_MAX_ARGS * OWN_ARG_SIZE]  # saved_bind_task (-1 if unbound)
+    # Arguments have been evaluated, so an await on the RHS has already
+    # released its borrows. Check before assigning the new task's tag.
+    mov rdi, r15
+    mov esi, dword ptr [r12 + NODE_OFF_TOK]
+    call own_check_task_replacement
     xor ebx, ebx
 .Lccn_as_loop:
     cmp ebx, r13d
@@ -2835,7 +2857,16 @@ own_walk_stmt:
     mov byte ptr [rcx + r13], OWN_K_SYNC
     jmp .Lows_ret
 .Lows_as_chk_task:
-    mov edi, edx
+    cmp edx, r13d
+    je .Lows_as_sclear
+    lea rax, [rip + own_kind]
+    cmp byte ptr [rax + r13], OWN_K_TASK
+    jne .Lows_as_sclear
+    mov ebx, edx
+    mov edi, r13d
+    mov esi, dword ptr [r12 + NODE_OFF_TOK]
+    call own_check_task_replacement
+    mov edi, ebx
     mov esi, r13d
     call own_transfer_task
     jmp .Lows_as_sclear
@@ -3379,7 +3410,9 @@ own_walk_switch_match:
     lea rax, [rsp + 40]
     mov qword ptr [rsp + 56], rax                       # default hit flag ptr for match
 
-    # Inside switch (not match), `break` and normal arm exits share S_join and own_break_hit
+    # Every exit into S_join must use the same initialized flag. A match
+    # has its own flag because break still targets the enclosing construct.
+    lea rdx, [rsp + 40]
     cmp qword ptr [rsp + 48], 0
     jne 1f
     mov rax, qword ptr [rsp + 32]
@@ -3388,7 +3421,9 @@ own_walk_switch_match:
     lea rax, [rip + own_break_hit]
     mov qword ptr [rsp + 56], rax
 
-1:  mov rbx, qword ptr [r12 + NODE_OFF_B]   # first NODE_CASE
+    lea rdx, [rip + own_break_hit]
+1:  mov qword ptr [rsp + 56], rdx
+    mov rbx, qword ptr [r12 + NODE_OFF_B]   # first NODE_CASE
 .Lwsm_case:
     cmp rbx, -1; je .Lwsm_default
     cmp rbx, qword ptr [rip + g_node_count]; jae .Lwsm_default
@@ -3462,10 +3497,11 @@ own_walk_switch_match:
     call own_join_cur_into_snap
 
 .Lwsm_finish:
-    mov rsi, qword ptr [rsp + 56]
-    mov rcx, qword ptr [rsi]
+    # Save the switch result before restoring the outer break target.
     cmp qword ptr [rsp + 48], 0
     jne 9f
+    mov rax, qword ptr [rip + own_break_hit]
+    mov qword ptr [rsp + 40], rax
     mov rax, qword ptr [rsp + 8];  mov qword ptr [rip + own_break_ptr], rax
     mov rax, qword ptr [rsp + 16]; mov qword ptr [rip + own_break_hit], rax
 9:  test rcx, rcx

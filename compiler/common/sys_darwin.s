@@ -606,6 +606,15 @@ run_elf_in_memory:
     leave
     ret
 
+.global sys_readlink
+sys_readlink:
+    push rbp
+    mov rbp, rsp
+    and rsp, -16
+    call _readlink
+    leave
+    ret
+
 .global sys_getpid
 sys_getpid:
     jmp _getpid

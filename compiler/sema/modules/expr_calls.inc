@@ -156,6 +156,17 @@ sema_expr:
     mov eax, dword ptr [r12 + NODE_OFF_TYPE]
     jmp .Lse_ret
 
+# eax = full type, ecx = low-byte kind for indexing, slicing and iteration.
+# A future is not a collection. Fixed arrays use bit 29 for their length.
+sema_index_kind:
+    movzx ecx, al
+    cmp ecx, TY_ARRAY_BASE
+    jae 1f
+    test eax, TY_FUTURE_FLAG
+    jz 1f
+    mov ecx, TY_VOID
+1:  ret
+
 # `xs[i]` or `expr[i]` (array, slice, Vec, or str byte index -> u8)
 .Lse_index:
     cmp qword ptr [r12 + NODE_OFF_B], 0
@@ -171,13 +182,7 @@ sema_expr:
     mov dword ptr [r12 + NODE_OFF_SYM], ecx
     cmp eax, TY_STR
     je .Lse_index_str
-    movzx ecx, al
-    cmp ecx, TY_ARRAY_BASE
-    jb 9f
-    cmp ecx, TY_ARRAY_BASE + 16
-    jb 10f
-9:  test eax, TY_FUTURE_FLAG
-    jnz .Lse_noindex
+    call sema_index_kind
     cmp ecx, TY_VEC_BASE + 1
     jb .Lse_noindex
     cmp ecx, TY_MAP
@@ -208,13 +213,7 @@ sema_expr:
     mov r13d, eax                           # base_ty
     cmp r13d, TY_STR
     je .Lse_ieb_str
-    movzx ecx, r13b
-    cmp ecx, TY_ARRAY_BASE
-    jb 0f
-    cmp ecx, TY_ARRAY_BASE + 16
-    jb .Lse_ieb_chk_slice
-0:  test r13d, TY_FUTURE_FLAG
-    jnz .Lse_noindex
+    call sema_index_kind
     cmp ecx, TY_VEC_BASE + 1
     jb .Lse_ieb_chk_slice
     cmp ecx, TY_MAP
@@ -307,13 +306,7 @@ sema_expr:
     call sema_expr_a
     mov r13d, eax                           # base_ty
     mov dword ptr [r12 + NODE_OFF_AUX], r13d
-    movzx ecx, r13b
-    cmp ecx, TY_ARRAY_BASE
-    jb 0f
-    cmp ecx, TY_ARRAY_BASE + 16
-    jb .Lse_sl_chk_var_mut
-0:  test r13d, TY_FUTURE_FLAG
-    jnz .Lse_noindex
+    call sema_index_kind
     cmp ecx, TY_VEC_BASE + 1
     jb .Lse_noindex
     cmp ecx, TY_MAP
@@ -324,7 +317,9 @@ sema_expr:
     jb .Lse_sl_ro
     cmp ecx, TY_ARRAY_BASE
     jb .Lse_sl_mut
-    jmp .Lse_noindex
+    cmp ecx, TY_ARRAY_BASE + 16
+    jae .Lse_noindex
+    jmp .Lse_sl_chk_var_mut
 .Lse_sl_vec:
     cmp ecx, TY_VEC_AGG
     je .Lse_noindex
@@ -2474,6 +2469,18 @@ sema_cache_loop_len:
     mov ebx, eax                            # builtin id
     mov r13d, dword ptr [r12 + NODE_OFF_EXTRA] # argc
     mov r14, qword ptr [r12 + NODE_OFF_A]   # arg0
+    # These runtime bundles have no Windows ARM64 implementation.
+    # Reject them in check, before reaching the emitter's missing-helper guard.
+    cmp qword ptr [rip + g_target], TARGET_WINDOWS_ARM64
+    jne .Lse_builtin_switch
+    cmp ebx, BUILTIN_OS_CPU_COUNT
+    je .Lse_win_arm64_unavailable
+    lea ecx, [rbx - BUILTIN_CRYPTO_SHA256]
+    cmp ecx, BUILTIN_CRYPTO_MD5_B - BUILTIN_CRYPTO_SHA256
+    ja .Lse_builtin_switch
+.Lse_win_arm64_unavailable:
+    call .Lsbf_freestand
+.Lse_builtin_switch:
     SWITCH_BUILTIN ebx
     CASE ebx, BUILTIN_FS_OPEN_READ, .Lsbf_stream_open
     CASE ebx, BUILTIN_FS_OPEN_WRITE, .Lsbf_stream_open
@@ -2546,6 +2553,7 @@ sema_cache_loop_len:
     CASE ebx, BUILTIN_FS_READ_LINE, .Lsbf_read_line
     CASE ebx, BUILTIN_FS_READ_BYTES, .Lsbf_read_bytes
     CASE ebx, BUILTIN_FS_WRITE_BYTES, .Lsbf_write_bytes
+    CASE ebx, BUILTIN_FS_REPLACE_BYTES, .Lsbf_replace_bytes
     CASE ebx, BUILTIN_FS_WRITE_EXEC, .Lsbf_write_bytes
     CASE ebx, BUILTIN_FS_MKDIR, .Lsbf_remove
     CASE ebx, BUILTIN_FS_RMDIR, .Lsbf_remove
