@@ -286,51 +286,45 @@
 .Larh_net_rv:
     test rbx, HBIT_NET_RECV
     jz .Larh_net_cl
-    # --- HELPER_NET_RECV(x0=fd, x1=maxBytes) -> x0=cstr (uses 64 KiB RW .bss ring, leaf+branchless) ---
-    cmp qword ptr [rip + g_bss_size], 0x10000
+    # --- HELPER_NET_RECV(x0=fd, x1=maxBytes) -> x0=cstr (1 MiB atomic RW .bss ring + 64 KiB tail at bss+0x174000) ---
+    cmp qword ptr [rip + g_bss_size], 0x288000
     jae 1f
-    mov qword ptr [rip + g_bss_size], 0x10000
+    mov qword ptr [rip + g_bss_size], 0x288000
 1:  mov rax, qword ptr [rip + g_code_len]
     mov qword ptr [r12 + HELPER_NET_RECV * 8], rax
     WORDS
-    .long 0xA9BE53F3         # stp x19, x20, [sp, #-32]!
-    .long 0xA9015BF5         # stp x21, x22, [sp, #16]
-    .long 0xAA0003F3         # x19 = fd
-    .long 0xD2800029         # x9 = 1
+    .long 0xF81F0FF3         # str x19, [sp, #-16]!
+    .long 0xD2800029         # mov x9, #1
     .long 0xF100043F         # cmp x1, #1
-    .long 0x9A89A034         # csel x20, x1, x9, ge
+    .long 0x9A89A022         # csel x2, x1, x9, ge
+    .long 0xD29FFB89         # movz x9, #65500
+    .long 0xEB09005F         # cmp x2, x9
+    .long 0x9A89D042         # csel x2, x2, x9, le
     WORDS_END
-    mov edi, 9; mov esi, 65500; call a64_mov_imm64
-    WORD_PAIR 0xEB09029F, 0x9A89D294  # cmp x20, x9 ; csel x20, x20, x9, le
-    # adrp x21, bss_page (patched with PATCH_BSS)
+    # adrp x10, bss_page (patched with PATCH_BSS)
     mov r13, qword ptr [rip + g_code_len]
-    mov edi, 0x90000015; call a64_emit32
+    mov edi, 0x9000000A; call a64_emit32
     mov edi, r13d; mov esi, PATCH_BSS; xor edx, edx; call patch_add_plain
-    WORD_PAIR 0xF94002B6, 0x8B1402C9  # ldr x22, [x21] (cursor) ; add x9, x22, x20
-    mov edi, 0x91000529; call a64_emit32  # add x9, x9, #1
-    mov edi, 10; mov esi, 65520; call a64_mov_imm64
     WORDS
-    .long 0xEB0A013F         # cmp x9, x10
-    .long 0x9A9F92D6         # csel x22, x22, xzr, ls
-    .long 0xAA1303E0         # x0 = fd
-    .long 0x8B1602A1         # add x1, x21, x22
-    .long 0x91004021         # add x1, x1, #16
-    .long 0xAA1403E2         # x2 = maxBytes
+    .long 0x9145D14A         # add x10, x10, #0x174, lsl #12 (bss + 0x174000)
+    .long 0x91004049         # add x9, x2, #16 (align_up(maxBytes + 1, 16))
+    .long 0x927CED29         # and x9, x9, #-16
+    .long 0xC85FFD53         # 1: ldaxr x19, [x10] (atomic cursor reservation before syscall)
+    .long 0x8B09026B         # add x11, x19, x9
+    .long 0xC80CFD4B         # stlxr w12, x11, [x10]
+    .long 0x35FFFFAC         # cbnz w12, 1b (-12)
+    .long 0x92404E73         # and x19, x19, #0xFFFFF (1 MiB ring)
+    .long 0x8B130153         # add x19, x10, x19
+    .long 0x91010273         # add x19, x19, #64 (cursor in own 64B cache line)
+    .long 0xAA1303E1         # mov x1, x19 (x0=fd, x1=buf, x2=maxBytes)
     WORDS_END
     mov edi, 63; mov esi, 3; call a64_emit_syscall_checked
     WORDS
     .long 0xF100001F         # cmp x0, #0
     .long 0x9A9FA000         # csel x0, x0, xzr, ge
-    .long 0x8B1602A9         # add x9, x21, x22
-    .long 0x91004129         # add x9, x9, #16 (buf)
-    .long 0x3820693F         # strb wzr, [x9, x0]
-    .long 0x8B0002CA         # add x10, x22, x0
-    .long 0x9100214A         # add x10, x10, #8
-    .long 0x927DF14A         # and x10, x10, #-8 (1-insn align!)
-    .long 0xF90002AA         # str x10, [x21]
-    .long 0xAA0903E0         # mov x0, x9
-    .long 0xA9415BF5         # ldp x21, x22, [sp, #16]
-    .long 0xA8C253F3         # ldp x19, x20, [sp], #32
+    .long 0x38206A7F         # strb wzr, [x19, x0]
+    .long 0xAA1303E0         # mov x0, x19
+    .long 0xF84107F3         # ldr x19, [sp], #16
     .long 0xD65F03C0         # ret
     WORDS_END
 
@@ -555,7 +549,14 @@ a64_emit_str_helpers:
     bt rbx, HELPER_STR_ENDS;     jc 3f
     bt rbx, HELPER_FS_WRITE_FILE;jnc 4f
 3:  bts rbx, HELPER_STR_LEN
-4:  mov qword ptr [rip + g_used_helpers], rbx
+4:  cmp qword ptr [rip + g_target], TARGET_UEFI_ARM64
+    jne 40f
+    test qword ptr [rip + g_used_helpers2], HBIT2_UEFI_FS
+    jnz 401f
+    bt qword ptr [rip + g_used_helpers2], UEFI_VAR_BIT
+    jnc 40f
+401: bts rbx, HELPER_STR_ALLOC
+40: mov qword ptr [rip + g_used_helpers], rbx
 
     test qword ptr [rip + g_used_helpers2], HBIT2_STR_SCOPE
     jz .Lash_alloc
@@ -592,6 +593,9 @@ a64_emit_str_helpers:
 7:
     # Keep up to 16 blocks of 1 MiB for the next refill, so that a loop that builds
     # strings does not get the same memory from the system again and again.
+    # On UEFI AArch64, return slabs immediately to BootServices->FreePool on rewind.
+    cmp qword ptr [rip + g_target], TARGET_UEFI_ARM64
+    je 70f
     WORDS
     .long 0xF85F012B         # ldur x11, [x9, #-16] (size)
     .long 0xF144017F         # cmp x11, #0x100, lsl #12
@@ -605,7 +609,7 @@ a64_emit_str_helpers:
     WORDS_END
     call a64_emit_b_ph
     mov rdi, rax; mov rsi, r13; call a64_patch_b26
-    WORD_PAIR 0xA9BF7BE0, 0xF81E0FE9  # stp x0, x30, [sp, #-16]! ; str x9, [sp, #-32]!
+70: WORD_PAIR 0xA9BF7BE0, 0xF81E0FE9  # stp x0, x30, [sp, #-16]! ; str x9, [sp, #-32]!
     mov edi, 0x910003E0; call a64_emit32  # mov x0, sp
     mov edi, HELPER_VEC_FREE; call a64_helper_direct
     WORD_PAIR 0x910083FF, 0xA8C17BE0  # add sp, sp, #32 ; ldp x0, x30, [sp], #16
