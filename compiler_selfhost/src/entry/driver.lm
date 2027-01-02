@@ -3,7 +3,7 @@
 import * as fs from "fs";
 import * as os from "os";
 import { compilerVersion, projectEdition } from "../build_info.lm";
-import { hostDefaultTarget, hostTargetName, hostReadLine, hostBytesToStr } from "../host_target.lm";
+import { hostDefaultTarget, hostTargetName, hostReadLine, hostBytesToStr, hostChdir } from "../host_target.lm";
 import {
     TGT_LINUX_X64, TGT_LINUX_A64, TGT_LINUX_A32, TGT_LINUX_X86, TGT_RISCV64, TGT_RISCV32,
     TGT_MACOS_A64, TGT_MACOS_X64, TGT_WIN_X64, TGT_WIN_X86, TGT_WIN_A64, TGT_WIN_A32, TGT_MBR,
@@ -152,8 +152,10 @@ function isPlainRelative(path: str): bool {
 }
 
 // Enter a newly created project directory and verify cwd actually moved into it.
-// Uses a 0-byte sentinel inside `pname` on 64-bit hosts because `os.chdir` returns
-// Result<i64,i64> on full/linux-x86_64 builds and i64 on other selfhost targets.
+// Compact hosts return a direct chdir status from `hostChdir` (1 = ok, -1 = err).
+// 64-bit hosts return 0 from `hostChdir` (shared across full and selfhost builds
+// where `os.chdir` has different return types) and verify via a 0-byte sentinel
+// inside `pname` using `hostBytesToStr`.
 function enterNewProjectDir(pname: str): bool {
     const checkRel = isPlainRelative(pname);
     const plen = pname.len() as i64;
@@ -194,7 +196,17 @@ function enterNewProjectDir(pname: str): bool {
             return false;
         }
     }
-    os.chdir(pname);
+    const ch = hostChdir(pname);
+    if (ch < 0) {
+        if (hasProbe) { fs.remove(probePath); }
+        return false;
+    }
+    if (ch == 0) {
+        if (!hasProbe) {
+            return false;
+        }
+        os.chdir(pname);
+    }
     if (hasProbe) {
         if (!fs.exists(probeName)) {
             fs.remove(probePath);

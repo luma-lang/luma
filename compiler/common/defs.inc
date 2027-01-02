@@ -142,6 +142,7 @@
 .equ STR_POOL_CAP,          0x8000000  # 128 MiB decoded string pool
 .equ PATCH_BUF_CAP,         0x8000000  # 128 MiB = 8,388,608 patches
 .equ VMETA_CAP,             0x800000   # 8 MiB   = 2,097,152 per-variable type entries
+.equ ARENA_GUARD,           0x10000    # 64 KiB inaccessible guard region after each arena buffer
 .equ TOK_MAX,               TOK_BUF_CAP / 32
 .equ NODE_MAX,              NODE_BUF_CAP / 64
 .equ FN_MAX,                FN_BUF_CAP / 64
@@ -404,6 +405,7 @@
 .equ CAP_BOUND_MAX,         65536 # names bound inside one closure
 
 .equ STRUCT_MAX,            64
+.equ STRUCT_SIZE_MAX,       6291456 # maximum struct byte size (6 MiB)
 .equ STRUCT_OFF_NAME_PTR,   0
 .equ STRUCT_OFF_NAME_LEN,   8
 .equ STRUCT_OFF_DEF_TOK,    12
@@ -583,6 +585,7 @@
 .equ PATCH_DATA,            6    # UEFI .data section RIP-relative reference
 .equ PATCH_BSS,             7    # Writable RW .bss base address (e.g. 64 KiB net recv ring)
 .equ PATCH_IAT,             8    # Windows PE32+ .idata IAT slot (target = WIN_IAT_*)
+.equ PATCH_ASYNC_THUNK,     9    # ARM64: address of per-async-fn argument-unpacking thunk
 
 # Let a publisher rename or replace a file while a reader holds the old snapshot.
 .equ .Lwin_read_share, 5    # FILE_SHARE_READ | FILE_SHARE_DELETE

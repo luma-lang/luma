@@ -201,6 +201,17 @@ sys_mmap_anon:
     leave
     ret
 
+# sys_mprotect_none(rdi=addr, rsi=len) -> rax
+.global sys_mprotect_none
+sys_mprotect_none:
+    push rbp
+    mov rbp, rsp
+    and rsp, -16
+    xor edx, edx                        # PROT_NONE
+    call _mprotect
+    leave
+    ret
+
 # sys_release_mem(rdi=ptr, rsi=len)
 .global sys_release_mem
 sys_release_mem:
@@ -273,6 +284,28 @@ sys_exit:
     and rsp, -16
     call __exit
     ud2
+
+# sys_is_dir(rdi=path) -> eax (1 if path is an existing directory, else 0)
+.global sys_is_dir
+sys_is_dir:
+    push rbp
+    mov rbp, rsp
+    sub rsp, 160
+    and rsp, -16
+    mov rsi, rsp
+    call _stat$INODE64
+    test eax, eax
+    js 1f
+    movzx eax, word ptr [rsp + 4]
+    and eax, 0xf000
+    cmp eax, 0x4000                     # S_IFDIR
+    sete al
+    movzx eax, al
+    leave
+    ret
+1:  xor eax, eax
+    leave
+    ret
 
 # sys_stat_dev_ino(rdi=path, rsi=out_16B) -> rax (file size or negative error)
 .global sys_stat_dev_ino

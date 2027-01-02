@@ -241,6 +241,7 @@ def pack(arch, source):
 def main():
     for arch, source, output in BLOBS:
         body, table, parts, ops = pack(arch, source)
+        assert len(parts) <= 1024, f"{output}: {len(parts)} sections exceeds EXT_MAX_SECTIONS (1024)"
         raw = body + table
         lz = huff_lz.pack(raw, arch == "aarch64")
         huff_lz.write_inc(ROOT / output, lz, len(raw), f"code {len(body)}")

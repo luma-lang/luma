@@ -875,21 +875,14 @@ own_check_exit_async:
     ret
 
 # A replacement task cannot release borrows held by its predecessor.
-# edi = destination task, esi = replacement token
+# rdi = destination task (may have 0x10000 flag bit, or -1 if unbound), esi = replacement token
 own_check_task_replacement:
-    mov rcx, qword ptr [rip + own_nvars]
-    cmp rdi, rcx; jae 2f
-    lea edx, [edi + 1]
-    lea r8, [rip + own_async_task]
-    xor eax, eax
-1:  cmp rax, rcx; jae 2f
-    cmp word ptr [r8 + rax * 2], dx
-    je 3f
-    inc rax
-    jmp 1b
-2:  ret
-3:  mov edi, eax
-    jmp own_check_mut_async
+    cmp rdi, -1
+    je 1f
+    and edi, 0xFFFF
+    mov rdx, -1
+    jmp own_check_reassign_task
+1:  ret
 # own_check_reassign_task(edi=lhs_vid, esi=assign_tok, rdx=rhs_node_idx):
 # Report E0205 if reassigning a Future<T> variable that still holds active async borrows.
 own_check_reassign_task:
@@ -1228,6 +1221,7 @@ own_builtin_arg_kind:
     cmp edi, BUILTIN_NET_WRITE_U64LE;    je .Lbak_mut0
     cmp edi, BUILTIN_NET_WRITE_U16LE;    je .Lbak_mut0
     cmp edi, BUILTIN_NET_WRITE_U16BE;    je .Lbak_mut0
+    cmp edi, BUILTIN_CRYPTO_RAND_B;      je .Lbak_mut0
     cmp edi, BUILTIN_NET_COPY_BYTES;     je .Lbak_mut0_sh2
     cmp edi, BUILTIN_NET_COPY_RANGE;     je .Lbak_mut0_sh2
     cmp edi, BUILTIN_NET_UDP_RECV_FROM;  je .Lbak_mut12
@@ -1244,6 +1238,8 @@ own_builtin_arg_kind:
     cmp edi, BUILTIN_NET_READ_U64LE;     je .Lbak_sh0
     cmp edi, BUILTIN_NET_READ_U16LE;     je .Lbak_sh0
     cmp edi, BUILTIN_NET_READ_U16BE;     je .Lbak_sh0
+    cmp edi, BUILTIN_CRYPTO_SHA256_B;    je .Lbak_sh0
+    cmp edi, BUILTIN_CRYPTO_MD5_B;       je .Lbak_sh0
     cmp edi, BUILTIN_NET_EQ_BYTES;       je .Lbak_sh02
     cmp edi, BUILTIN_NET_UDP_SEND_BYTES; je .Lbak_sh13
     cmp edi, BUILTIN_NET_UDP_SEND_BATCH; je .Lbak_sh123
@@ -2214,6 +2210,7 @@ own_walk_expr:
     push rbx
     push r12
     push r13
+    push r14
 
     cmp rdi, -1
     je .Lowe_ret
@@ -2228,6 +2225,7 @@ own_walk_expr:
     cmp eax, NODE_CALL;       je .Lowe_call
     cmp eax, NODE_METHOD;     je .Lowe_method
     cmp eax, NODE_CALL_IND;   je .Lowe_call_ind
+    cmp eax, NODE_CLOSURE;    je .Lowe_closure
     cmp eax, NODE_IDENT;      je .Lowe_ident
     cmp eax, NODE_OPT_UNWRAP; je .Lowe_ident
     cmp eax, NODE_INDEX;      je .Lowe_index
@@ -2264,6 +2262,54 @@ own_walk_expr:
     mov rdi, r12
     call own_check_call_ind_node
     jmp .Lowe_ret
+
+.Lowe_closure:
+    mov qword ptr [rip + own_bind_task], -1
+    mov eax, dword ptr [r12 + NODE_OFF_AUX]
+    test eax, eax
+    jz .Lowe_ret
+    dec eax
+    cmp rax, CAP_MAX
+    jae .Lowe_ret
+    imul rbx, rax, CAP_ENTRY_SIZE
+    lea rax, [rip + g_captures]
+    add rbx, rax                            # cap_ptr
+    mov r13d, dword ptr [rbx + 0]           # capture count
+    cmp r13d, 8
+    jbe 1f
+    mov r13d, 8
+1:  xor r14d, r14d
+.Lowe_cl_loop:
+    cmp r14d, r13d
+    jae .Lowe_ret
+    mov eax, dword ptr [rbx + 16 + r14 * 4] # outer var_id
+    cmp rax, qword ptr [rip + own_nvars]
+    jae .Lowe_cl_next
+    mov edi, eax
+    mov esi, dword ptr [r12 + NODE_OFF_TOK]
+    call own_check_read_async
+    mov eax, dword ptr [rbx + 16 + r14 * 4]
+    lea rcx, [rip + own_sync_grp]
+    movzx edx, word ptr [rcx + rax * 2]
+    test edx, edx
+    jz .Lowe_cl_next
+    dec edx                                 # root_vid
+    cmp rdx, qword ptr [rip + own_nvars]
+    jae .Lowe_cl_next
+    lea r8, [rip + own_state]
+    movzx ecx, byte ptr [r8 + rdx]
+    mov edi, dword ptr [r12 + NODE_OFF_TOK]
+    lea r9, [rip + own_def_tok]
+    mov esi, dword ptr [r9 + rdx * 4]
+    cmp ecx, OWN_ST_FREED;  je .Lowe_cl_sfreed
+    cmp ecx, OWN_ST_MFREED; je .Lowe_cl_sfreed
+    call own_report_borrow
+    jmp .Lowe_cl_next
+.Lowe_cl_sfreed:
+    call own_report_sync_freed
+.Lowe_cl_next:
+    inc r14d
+    jmp .Lowe_cl_loop
 
 .Lowe_ident:
     mov edi, dword ptr [r12 + NODE_OFF_SYM]
@@ -2392,6 +2438,7 @@ own_walk_expr:
     jmp 1b
 
 .Lowe_ret:
+    pop r14
     pop r13
     pop r12
     pop rbx
@@ -2433,11 +2480,14 @@ own_walk_block:
     push r13
     push r14
     push r15
-    sub rsp, 96
-    # locals for defer scope:
+    sub rsp, 200
+    # locals for defer scope (rsp is 16B aligned: 8 ret + 8 rbp + 40 regs + 200 = 256):
     # [rsp+0]=old_sp, [rsp+8]=old_defer_ptr, [rsp+16]=old_defer_hit,
     # [rsp+24]=s_norm, [rsp+32]=div_norm, [rsp+40]=cleanup_node, [rsp+48]=tmp_hit, [rsp+56]=saved_silent,
-    # [rsp+64]=old_defer_ret_ptr, [rsp+72]=old_defer_ret_hit, [rsp+80]=defer_ret_snap, [rsp+88]=ret_hit
+    # [rsp+64]=old_defer_ret_ptr, [rsp+72]=old_defer_ret_hit, [rsp+80]=defer_ret_snap, [rsp+88]=ret_hit,
+    # [rsp+96]=old_break_ptr, [rsp+104]=old_break_hit, [rsp+112]=defer_brk_snap, [rsp+120]=brk_hit,
+    # [rsp+128]=old_cont_ptr, [rsp+136]=old_cont_hit, [rsp+144]=defer_cnt_snap, [rsp+152]=cnt_hit,
+    # [rsp+160]=old_catch_ptr, [rsp+168]=old_catch_hit, [rsp+176]=defer_catch_snap, [rsp+184]=catch_hit
 
     cmp rdi, -1; je .Lowb_ret
     cmp rdi, qword ptr [rip + g_node_count]; jae .Lowb_ret
@@ -2469,6 +2519,18 @@ own_walk_block:
     mov qword ptr [rsp + 64], rax
     mov rax, qword ptr [rip + own_defer_ret_hit]
     mov qword ptr [rsp + 72], rax
+    mov rax, qword ptr [rip + own_break_ptr]
+    mov qword ptr [rsp + 96], rax
+    mov rax, qword ptr [rip + own_break_hit]
+    mov qword ptr [rsp + 104], rax
+    mov rax, qword ptr [rip + own_cont_ptr]
+    mov qword ptr [rsp + 128], rax
+    mov rax, qword ptr [rip + own_cont_hit]
+    mov qword ptr [rsp + 136], rax
+    mov rax, qword ptr [rip + own_catch_ptr]
+    mov qword ptr [rsp + 160], rax
+    mov rax, qword ptr [rip + own_catch_hit]
+    mov qword ptr [rsp + 168], rax
 
     call own_snap_alloc
     mov r14, rax                            # defer_join_snap
@@ -2478,7 +2540,29 @@ own_walk_block:
     mov qword ptr [rsp + 80], rax           # defer_ret_snap
     mov qword ptr [rip + own_defer_ret_ptr], rax
     mov qword ptr [rip + own_defer_ret_hit], 0
-    inc qword ptr [rip + own_defer_depth]
+
+    mov qword ptr [rsp + 112], 0
+    mov qword ptr [rip + own_break_hit], 0
+    cmp qword ptr [rsp + 96], 0
+    je 1f
+    call own_snap_alloc
+    mov qword ptr [rsp + 112], rax          # defer_brk_snap
+    mov qword ptr [rip + own_break_ptr], rax
+1:  mov qword ptr [rsp + 144], 0
+    mov qword ptr [rip + own_cont_hit], 0
+    cmp qword ptr [rsp + 128], 0
+    je 2f
+    call own_snap_alloc
+    mov qword ptr [rsp + 144], rax          # defer_cnt_snap
+    mov qword ptr [rip + own_cont_ptr], rax
+2:  mov qword ptr [rsp + 176], 0
+    mov qword ptr [rip + own_catch_hit], 0
+    cmp qword ptr [rsp + 160], 0
+    je 3f
+    call own_snap_alloc
+    mov qword ptr [rsp + 176], rax          # defer_catch_snap
+    mov qword ptr [rip + own_catch_ptr], rax
+3:  inc qword ptr [rip + own_defer_depth]
 
     # Walk remainder body
     mov rdi, rbx
@@ -2488,10 +2572,16 @@ own_walk_block:
     mov r15, qword ptr [rip + own_defer_hit] # early_exit_hit (0 or 1)
     mov rax, qword ptr [rip + own_defer_ret_hit]
     mov qword ptr [rsp + 88], rax           # ret_hit (function-exiting return/?)
+    mov rax, qword ptr [rip + own_break_hit]
+    mov qword ptr [rsp + 120], rax          # brk_hit
+    mov rax, qword ptr [rip + own_cont_hit]
+    mov qword ptr [rsp + 152], rax          # cnt_hit
+    mov rax, qword ptr [rip + own_catch_hit]
+    mov qword ptr [rsp + 184], rax          # catch_hit
     mov rax, qword ptr [rip + own_diverged]
     mov qword ptr [rsp + 32], rax           # div_norm
 
-    # Restore outer defer join pointers BEFORE running D (and propagate early exits upward)
+    # Restore outer defer/break/cont/catch pointers BEFORE running D (and propagate early exits upward)
     mov rcx, qword ptr [rsp + 8]
     mov qword ptr [rip + own_defer_ptr], rcx
     mov rcx, qword ptr [rsp + 16]
@@ -2500,6 +2590,18 @@ own_walk_block:
     mov qword ptr [rip + own_defer_ret_ptr], rcx
     mov rcx, qword ptr [rsp + 72]
     mov qword ptr [rip + own_defer_ret_hit], rcx
+    mov rcx, qword ptr [rsp + 96]
+    mov qword ptr [rip + own_break_ptr], rcx
+    mov rcx, qword ptr [rsp + 104]
+    mov qword ptr [rip + own_break_hit], rcx
+    mov rcx, qword ptr [rsp + 128]
+    mov qword ptr [rip + own_cont_ptr], rcx
+    mov rcx, qword ptr [rsp + 136]
+    mov qword ptr [rip + own_cont_hit], rcx
+    mov rcx, qword ptr [rsp + 160]
+    mov qword ptr [rip + own_catch_ptr], rcx
+    mov rcx, qword ptr [rsp + 168]
+    mov qword ptr [rip + own_catch_hit], rcx
 
     # Save S_norm if !div_norm
     mov qword ptr [rsp + 24], 0
@@ -2551,6 +2653,69 @@ own_walk_block:
     jne .Lowb_def_post_ret
     call own_check_exit_async
 .Lowb_def_post_ret:
+    # Handle break exiting this defer scope: run D silently on defer_brk_snap, join into outer break target
+    cmp qword ptr [rsp + 120], 0
+    je .Lowb_def_post_brk
+    cmp qword ptr [rsp + 112], 0
+    je .Lowb_def_post_brk
+    mov rdi, qword ptr [rsp + 112]
+    call own_snap_restore
+    mov qword ptr [rip + own_diverged], 0
+    mov rax, qword ptr [rip + own_silent]
+    mov qword ptr [rsp + 56], rax
+    mov qword ptr [rip + own_silent], 1
+    mov rdi, qword ptr [rsp + 40]
+    call own_walk_stmt
+    mov rax, qword ptr [rsp + 56]
+    mov qword ptr [rip + own_silent], rax
+    cmp qword ptr [rip + own_diverged], 0
+    jne .Lowb_def_post_brk
+    mov rdi, qword ptr [rip + own_break_ptr]
+    lea rsi, [rip + own_break_hit]
+    call own_join_cur_into_snap
+.Lowb_def_post_brk:
+    # Handle continue exiting this defer scope: run D silently on defer_cnt_snap, join into outer cont target
+    cmp qword ptr [rsp + 152], 0
+    je .Lowb_def_post_cnt
+    cmp qword ptr [rsp + 144], 0
+    je .Lowb_def_post_cnt
+    mov rdi, qword ptr [rsp + 144]
+    call own_snap_restore
+    mov qword ptr [rip + own_diverged], 0
+    mov rax, qword ptr [rip + own_silent]
+    mov qword ptr [rsp + 56], rax
+    mov qword ptr [rip + own_silent], 1
+    mov rdi, qword ptr [rsp + 40]
+    call own_walk_stmt
+    mov rax, qword ptr [rsp + 56]
+    mov qword ptr [rip + own_silent], rax
+    cmp qword ptr [rip + own_diverged], 0
+    jne .Lowb_def_post_cnt
+    mov rdi, qword ptr [rip + own_cont_ptr]
+    lea rsi, [rip + own_cont_hit]
+    call own_join_cur_into_snap
+.Lowb_def_post_cnt:
+    # Handle try-local `?` exiting this defer scope: run D silently on defer_catch_snap, join into outer catch target
+    cmp qword ptr [rsp + 184], 0
+    je .Lowb_def_post_catch
+    cmp qword ptr [rsp + 176], 0
+    je .Lowb_def_post_catch
+    mov rdi, qword ptr [rsp + 176]
+    call own_snap_restore
+    mov qword ptr [rip + own_diverged], 0
+    mov rax, qword ptr [rip + own_silent]
+    mov qword ptr [rsp + 56], rax
+    mov qword ptr [rip + own_silent], 1
+    mov rdi, qword ptr [rsp + 40]
+    call own_walk_stmt
+    mov rax, qword ptr [rsp + 56]
+    mov qword ptr [rip + own_silent], rax
+    cmp qword ptr [rip + own_diverged], 0
+    jne .Lowb_def_post_catch
+    mov rdi, qword ptr [rip + own_catch_ptr]
+    lea rsi, [rip + own_catch_hit]
+    call own_join_cur_into_snap
+.Lowb_def_post_catch:
     cmp qword ptr [rsp + 32], 0
     je .Lowb_def_norm_run
     mov qword ptr [rip + own_diverged], 1
@@ -2677,7 +2842,7 @@ own_walk_block:
     jmp .Lowb_loop
 
 .Lowb_ret:
-    add rsp, 96
+    add rsp, 200
     pop r15
     pop r14
     pop r13
@@ -3504,7 +3669,7 @@ own_walk_switch_match:
     mov qword ptr [rsp + 40], rax
     mov rax, qword ptr [rsp + 8];  mov qword ptr [rip + own_break_ptr], rax
     mov rax, qword ptr [rsp + 16]; mov qword ptr [rip + own_break_hit], rax
-9:  test rcx, rcx
+9:  cmp qword ptr [rsp + 40], 0
     jz .Lwsm_all_div
     mov rdi, qword ptr [rsp + 32]
     call own_snap_restore

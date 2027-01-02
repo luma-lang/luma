@@ -2192,6 +2192,8 @@ sema_synth_tok:
 1:  mov rax, qword ptr [rip + g_tok_count]
     mov r10, rax
     inc r10
+    cmp r10, TOK_MAX
+    ja .Lsst_full
     mov qword ptr [rip + g_tok_count], r10
     mov rcx, rax
     shl rcx, TOK_SHIFT
@@ -2203,6 +2205,8 @@ sema_synth_tok:
     mov qword ptr [rcx + TOK_OFF_PTR], rdi
     mov qword ptr [rcx + TOK_OFF_IVAL], 0
     ret
+.Lsst_full:
+    jmp fatal_too_large
 
 # sema_hint_push(): pushes current 40B closure hint onto s_hint_stk and clears active
 sema_hint_push:
@@ -2600,7 +2604,9 @@ sema_cap_try_var:
     je .Lctv_ret
     inc edx
     jmp 1b
-2:  # Safety check 1: reject owned heap collections & slices/fixed arrays (prevents UAF/double-free)
+2:  # Safety check 1: reject Future<T>, owned heap collections & slices/fixed arrays (prevents UAF/double-free)
+    test r14d, TY_FUTURE_FLAG
+    jnz .Lctv_own_err
     movzx eax, r14b
     cmp eax, TY_SB
     jb 3f

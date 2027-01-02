@@ -27,6 +27,26 @@ sys_is_runnable_target:
     sete al
     ret
 
+# sys_is_dir(rdi=path) -> eax (1 if path is an existing directory, else 0)
+.global sys_is_dir
+sys_is_dir:
+    sub rsp, 152
+    mov rsi, rsp
+    mov eax, 4                  # SYS_STAT
+    syscall
+    test rax, rax
+    js 1f
+    mov eax, dword ptr [rsp + 24]
+    and eax, 0xf000
+    cmp eax, 0x4000             # S_IFDIR
+    sete al
+    movzx eax, al
+    add rsp, 152
+    ret
+1:  xor eax, eax
+    add rsp, 152
+    ret
+
 # sys_stat_dev_ino(rdi=path, rsi=out_16B) -> rax (file size or negative error)
 # Writes 64-bit st_dev at [rsi+0] and 64-bit st_ino at [rsi+8].
 .global sys_stat_dev_ino
@@ -115,38 +135,50 @@ sys_mmap_anon:
     syscall
     ret
 
+# sys_mprotect_none(rdi=addr, rsi=len) -> rax
+.global sys_mprotect_none
+sys_mprotect_none:
+    xor edx, edx                        # PROT_NONE
+    mov eax, SYS_MPROTECT
+    syscall
+    ret
+
+# .Lai_part(rbx=cur, rdi=cap) -> rax=buf, rbx=cur+cap+ARENA_GUARD
+.Lai_part:
+    push rbx
+    add rbx, rdi
+    mov rdi, rbx
+    mov rsi, ARENA_GUARD
+    call sys_mprotect_none
+    add rbx, ARENA_GUARD
+    pop rax
+    ret
+
 # arena_init() -> rax (0 ok, -1 err)
 # Group the reservations on Linux x86-64. Add one buffer size at a
 # time so the total may exceed the signed 32-bit displacement limit.
+# Place an inaccessible guard page after each buffer.
 .global arena_init
 arena_init:
-    .equ ARENA_FRONT, SRC_BUF_CAP + TOK_BUF_CAP + NODE_BUF_CAP + FN_BUF_CAP + 65536 + VAR_BUF_CAP
-    .equ ARENA_BACK, CODE_BUF_CAP + RODATA_BUF_CAP + OUT_BUF_CAP + STR_POOL_CAP + PATCH_BUF_CAP
-    mov rdi, ARENA_FRONT + ARENA_BACK + VMETA_CAP * 2
+    .equ ARENA_FRONT, SRC_BUF_CAP + TOK_BUF_CAP + NODE_BUF_CAP + FN_BUF_CAP + 65536 + VAR_BUF_CAP + 5 * ARENA_GUARD
+    .equ ARENA_BACK, CODE_BUF_CAP + RODATA_BUF_CAP + OUT_BUF_CAP + STR_POOL_CAP + PATCH_BUF_CAP + 5 * ARENA_GUARD
+    mov rdi, ARENA_FRONT + ARENA_BACK + VMETA_CAP * 2 + ARENA_GUARD
     call sys_mmap_anon
     test rax, rax; js arena_init_independent
-    mov qword ptr [rip + g_src_buf], rax
-    add rax, SRC_BUF_CAP
-    mov qword ptr [rip + g_toks], rax
-    add rax, TOK_BUF_CAP
-    mov qword ptr [rip + g_nodes], rax
-    add rax, NODE_BUF_CAP
-    mov qword ptr [rip + g_fns_raw], rax
-    mov qword ptr [rip + g_fns], rax
-    add rax, FN_BUF_CAP + 65536
-    mov qword ptr [rip + g_vars], rax
-    add rax, VAR_BUF_CAP
-    mov qword ptr [rip + g_code_buf], rax
-    add rax, CODE_BUF_CAP
-    mov qword ptr [rip + g_rodata_buf], rax
-    add rax, RODATA_BUF_CAP
-    mov qword ptr [rip + g_out_buf], rax
-    add rax, OUT_BUF_CAP
-    mov qword ptr [rip + g_str_pool], rax
-    add rax, STR_POOL_CAP
-    mov qword ptr [rip + g_patches], rax
-    add rax, PATCH_BUF_CAP
-    mov qword ptr [rip + g_var_meta], rax
+    push rbx
+    mov rbx, rax
+    mov rdi, SRC_BUF_CAP;         call .Lai_part; mov qword ptr [rip + g_src_buf], rax
+    mov rdi, TOK_BUF_CAP;         call .Lai_part; mov qword ptr [rip + g_toks], rax
+    mov rdi, NODE_BUF_CAP;        call .Lai_part; mov qword ptr [rip + g_nodes], rax
+    mov rdi, FN_BUF_CAP + 65536;  call .Lai_part; mov qword ptr [rip + g_fns_raw], rax; mov qword ptr [rip + g_fns], rax
+    mov rdi, VAR_BUF_CAP;         call .Lai_part; mov qword ptr [rip + g_vars], rax
+    mov rdi, CODE_BUF_CAP;        call .Lai_part; mov qword ptr [rip + g_code_buf], rax
+    mov rdi, RODATA_BUF_CAP;      call .Lai_part; mov qword ptr [rip + g_rodata_buf], rax
+    mov rdi, OUT_BUF_CAP;         call .Lai_part; mov qword ptr [rip + g_out_buf], rax
+    mov rdi, STR_POOL_CAP;        call .Lai_part; mov qword ptr [rip + g_str_pool], rax
+    mov rdi, PATCH_BUF_CAP;       call .Lai_part; mov qword ptr [rip + g_patches], rax
+    mov rdi, VMETA_CAP * 2;       call .Lai_part; mov qword ptr [rip + g_var_meta], rax
+    pop rbx
     xor eax, eax
     ret
 

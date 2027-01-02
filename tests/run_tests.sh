@@ -222,6 +222,11 @@ if python3 "$ROOT/tests/cli/bench_file_errors.py" "$LUMA"; then
 else
     fail "Benchmark file error codes"
 fi
+if python3 -B "$ROOT/tests/cli/catch_returns.py"; then
+    ok "No program returns after a catch block that only panics"
+else
+    fail "Dead return after a panicking catch block"
+fi
 if python3 "$ROOT/tests/regressions/saved_registers.py" "$LUMA"; then
     ok "Functions keep the register values of their callers"
 else
@@ -236,6 +241,11 @@ if python3 "$ROOT/tests/regressions/boot_sector.py" "$LUMA"; then
     ok "A boot sector prints every line"
 else
     fail "Boot sector output"
+fi
+if python3 "$ROOT/tests/regressions/prod_ext_fp_regs.py" "$LUMA"; then
+    ok "Production runtime operations keep caller floating-point registers"
+else
+    fail "Production runtime operation clobbered a floating-point register"
 fi
 if python3 "$ROOT/tests/regressions/no_crash.py" "$LUMA"; then
     ok "The compiler never crashes on any target"
@@ -316,10 +326,25 @@ if python3 "$ROOT/tests/regressions/cpu_features.py" "$LUMA"; then
 else
     fail "Crypto needs instructions that some ARM64 processors lack"
 fi
+if python3 "$ROOT/tests/regressions/table_limits.py" "$LUMA"; then
+    ok "Token, AST node, and string pool limits stop cleanly with a named error"
+else
+    fail "Token, AST node, and string pool limits"
+fi
+if python3 "$ROOT/tests/regressions/code_buffer_limit.py" "$LUMA"; then
+    ok "Code and rodata buffer limits fail cleanly without writing an output file"
+else
+    fail "Code and rodata buffer limits"
+fi
 if python3 "$ROOT/tests/cli/digest_lengths.py" "$LUMA"; then
     ok "SHA-1 and Base64 of every length"
 else
     fail "SHA-1 or Base64 is wrong for some length"
+fi
+if python3 "$ROOT/tests/regressions/struct_size_limit.py" "$LUMA"; then
+    ok "Structs and generic structs enforce the 6 MiB size limit"
+else
+    fail "Structs and generic structs enforce the 6 MiB size limit"
 fi
 if python3 "$ROOT/tests/regressions/limits.py" "$LUMA"; then
     ok "Very large and very deep programs run or give a named error"
@@ -4574,6 +4599,11 @@ if timeout 120s python3 tests/fs/string_arena.py "$LUMA"; then
 else
     fail "Request string lifetimes"
 fi
+if timeout 120s python3 tests/fs/riscv_collections.py "$LUMA"; then
+    ok "RISC-V 64 Vec and StringBuilder buffers are reclaimed on growth and scope exit"
+else
+    fail "RISC-V 64 collection lifetimes"
+fi
 
 if timeout 45s python3 -B tests/sync/request_lifetime.py "$LUMA"; then
     ok "Concurrent workers retain request data and release sockets and stacks"
@@ -4617,11 +4647,21 @@ if python3 tests/net/readable.py "$LUMA"; then
 else
     fail "Socket readiness and HTTP timeouts"
 fi
+if python3 tests/net/dns_limits.py "$LUMA"; then
+    ok "DNS host name length and label limits"
+else
+    fail "DNS host name length and label limits"
+fi
 if command -v qemu-aarch64 >/dev/null 2>&1; then
     if python3 tests/net/readable.py "$LUMA" --target linux-arm64 --runner qemu-aarch64; then
         ok "ARM64 socket readiness and HTTP shutdown"
     else
         fail "ARM64 socket readiness and HTTP timeouts"
+    fi
+    if python3 tests/net/dns_limits.py "$LUMA" --target linux-arm64 --runner qemu-aarch64; then
+        ok "ARM64 DNS host name length and label limits"
+    else
+        fail "ARM64 DNS host name length and label limits"
     fi
 fi
 
@@ -4679,6 +4719,30 @@ if timeout 60s python3 -B "$ROOT/tests/cli/prod_tls_test.py" "$LUMA"; then
     ok "Phase 2/3/4: match, trait/impl, async/await, crypto/gzip/DNS/IPv6, 9-version SSL/TLS/DTLS + OpenSSL interop"
 else
     fail "prod_tls_test"
+fi
+if timeout 180s python3 -B "$ROOT/tests/regressions/dtls_reliability.py" "$LUMA"; then
+    ok "DTLS handshake fragmentation, loss/duplication recovery, and no-peer timeout"
+else
+    fail "dtls_reliability"
+fi
+
+if timeout 60s python3 -B "$ROOT/tests/net/dtls_record_bounds.py" "$LUMA"; then
+    ok "DTLS record length bounds"
+else
+    fail "dtls_record_bounds"
+fi
+if command -v qemu-aarch64 >/dev/null 2>&1; then
+    if timeout 60s python3 -B "$ROOT/tests/net/dtls_record_bounds.py" "$LUMA" --target linux-arm64 --runner qemu-aarch64; then
+        ok "ARM64 DTLS record length bounds"
+    else
+        fail "ARM64 dtls_record_bounds"
+    fi
+fi
+
+if timeout 60s python3 -B "$ROOT/tests/net/tls_cert_validation.py" "$LUMA"; then
+    ok "TLS/DTLS server certificate and key validation"
+else
+    fail "tls_cert_validation"
 fi
 
 if timeout 60s python3 -B "$ROOT/tests/cli/compiler_unlimited_test.py" "$LUMA"; then

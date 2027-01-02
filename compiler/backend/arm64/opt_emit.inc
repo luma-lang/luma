@@ -93,6 +93,8 @@ a64_add_rodata_f64:
 3:  inc rdx
     jmp 1b
 2:  mov rax, qword ptr [rip + g_rodata_len]
+    cmp rax, RODATA_BUF_CAP - 8
+    ja .La64_rodata_full
     mov r10, qword ptr [rip + g_rodata_buf]
     mov qword ptr [r10 + rax], rdi
     lea r11, [rax + 8]
@@ -443,7 +445,9 @@ a64_scan_node:
     mov rdx, qword ptr [rip + a64_var_flags]
     or byte ptr [rdx + rdi], 8              # pointer/value escapes beyond .len()!
     mov rcx, qword ptr [rip + a64_cur_vmeta]
-    movzx eax, byte ptr [rcx + rdi * 4]
+    mov eax, dword ptr [rcx + rdi * 4]
+    test eax, TY_FUTURE_FLAG; jnz .Lasn_ret
+    movzx eax, al
     cmp eax, TY_SLICE_BASE; jb .Lasn_ret
     cmp eax, TY_ARRAY_BASE; jae .Lasn_ret
     inc edi; mov esi, r13d; call a64_add_weight # slice len var (sym + 1)!
@@ -484,7 +488,9 @@ a64_scan_node:
     or byte ptr [rdx + rdi], 4
 .Lasn_la_slice:
     mov rcx, qword ptr [rip + a64_cur_vmeta]
-    movzx eax, byte ptr [rcx + rdi * 4]
+    mov eax, dword ptr [rcx + rdi * 4]
+    test eax, TY_FUTURE_FLAG; jnz .Lasn_a
+    movzx eax, al
     cmp eax, TY_SB; jb .Lasn_a
     cmp eax, TY_SLICE_BASE; jae .Lasn_a
     # Assigning through a borrowed parameter can call free/clone.
@@ -868,8 +874,8 @@ a64_var_is_scalar_eligible:
     jb 1f
     cmp edx, TY_ARRAY_BASE + 16
     jb .Lave_stk                            # fixed array (upper 16 bits = N, not VMETA_BYREF!)
-1:  test eax, VMETA_BYREF
-    jnz .Lave_int                           # byref pointer -> int register
+1:  test eax, VMETA_BYREF | TY_FUTURE_FLAG
+    jnz .Lave_int                           # byref pointer or Future<T> handle -> int register
     push rdx
     mov edi, eax
     call ty_agg_size
@@ -1069,7 +1075,7 @@ a64_analyze_fn:
     jae .Laaf_scan
     mov rcx, qword ptr [rip + a64_cur_vmeta]
     mov eax, dword ptr [rcx + rbx * 4]
-    test eax, VMETA_BYREF
+    test eax, VMETA_BYREF | TY_FUTURE_FLAG
     jnz .Laaf_dnext
     movzx edx, al
     cmp edx, TY_SB; jb .Laaf_dnext
@@ -1431,7 +1437,7 @@ a64_analyze_fn:
     cmp eax, 4; jne .Laaf_klen_next
     mov rsi, qword ptr [rip + a64_cur_vmeta]
     mov eax, dword ptr [rsi + r8 * 4]
-    test eax, VMETA_BYREF; jnz .Laaf_klen_next
+    test eax, VMETA_BYREF | TY_FUTURE_FLAG; jnz .Laaf_klen_next
     cmp al, TY_STR; jne .Laaf_klen_next
     lea rax, [r14 + r9 + 8]
     cmp rax, 255; ja .Laaf_klen_done
@@ -1810,7 +1816,11 @@ a64_emit_fexpr_into:
     mov rax, rbx; shl rax, FN_SHIFT; add rax, qword ptr [rip + g_fns]
     test dword ptr [rax + FN_OFF_FLAGS], FLAG_EXTERN | FLAG_FN_ASYNC
     jnz .Lafe_fallback
-    mov rdi, r12
+    test dword ptr [rax + FN_OFF_FLAGS], FLAG_FN_ASYNC
+    jz 1f
+    test dword ptr [r12 + NODE_OFF_FLAGS], FLAG_FN_ASYNC
+    jz .Lafe_fallback
+1:  mov rdi, r12
     mov esi, -1
     xor edx, edx
     call a64_emit_user_call                 # f64 result already in d0!
@@ -3859,8 +3869,26 @@ a64_inl_scan_node:
     jmp .Laisn_ret_eax
 
 .Laisn_for_range:
+    cmp qword ptr [rip + backend_defer_frame], 0
+    jne .Laisn_fr_mark
+    mov ecx, dword ptr [r13 + NODE_OFF_SYM]
+    mov eax, dword ptr [r12 + 52]           # callee fn_idx
+    shl rax, FN_SHIFT
+    add rax, qword ptr [rip + g_fns]
+    movzx edx, word ptr [rax + FN_OFF_NVARS]
+    cmp ecx, edx; jae .Laisn_fr_mark
+    mov eax, dword ptr [rax + FN_OFF_VMETA]
+    add rax, rcx
+    mov rdx, qword ptr [rip + g_var_meta]
+    mov eax, dword ptr [rdx + rax * 4]
+    movzx eax, al
+    cmp eax, 14; jae .Laisn_fr_try_unroll
+    lea rdx, [rip + g_ty_unsigned]
+    cmp byte ptr [rdx + rax], 0; jne .Laisn_fr_mark
+.Laisn_fr_try_unroll:
     mov rdi, r13; call a64_can_unroll_range
     test eax, eax; jnz .Laisn_fr_unroll
+.Laisn_fr_mark:
     mov ecx, dword ptr [r13 + NODE_OFF_SYM]
     cmp ecx, 32; jae .Laisn_no
     mov byte ptr [r12 + rcx], 1
@@ -4063,7 +4091,7 @@ a64_inl_check_fn:
     movzx edx, al
     cmp edx, TY_ARRAY_BASE; jb 7f
     cmp edx, TY_ARRAY_BASE + 16; jb .Laic_no # fixed array -> reject
-7:  test eax, VMETA_BYREF; jnz .Laic_vx
+7:  test eax, VMETA_BYREF | TY_FUTURE_FLAG; jnz .Laic_vx
     push r8; push r9; push rdx
     mov edi, eax; call ty_agg_size
     pop rdx; pop r9; pop r8
@@ -4174,7 +4202,7 @@ a64_try_inline_body:
     cmp byte ptr [rsp + rbx], 0; je .Latib_anext
     mov rsi, qword ptr [rip + a64_cur_vmeta]
     mov eax, dword ptr [rsi + rbx * 4]
-    test eax, VMETA_BYREF; jnz .Latib_ax
+    test eax, VMETA_BYREF | TY_FUTURE_FLAG; jnz .Latib_ax
     movzx edx, al
     cmp edx, TY_F64; je .Latib_ad
 .Latib_ax:

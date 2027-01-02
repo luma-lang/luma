@@ -40,6 +40,7 @@
 .equ L64_CLONE,          220
 .equ L64_EXECVE,         221
 .equ L64_MMAP,           222
+.equ L64_MPROTECT,       226
 .equ L64_WAIT4,          260
 .equ L64_MEMFD_CREATE,   279
 .equ L64_EXECVEAT,       281
@@ -244,6 +245,15 @@ sys_mmap_anon:
     svc #0
     ret
 
+.global sys_mprotect_none
+sys_mprotect_none:
+    mov x0, x1
+    mov x1, x2
+    mov x2, #0
+    mov x8, #L64_MPROTECT
+    svc #0
+    ret
+
 .global sys_release_mem
 sys_release_mem:
     cbz x1, 1f
@@ -338,6 +348,28 @@ sys_replace_mode:
     b.ne 2f
 1:  mov w0, #-1
 2:  add x28, x28, #144
+    ret
+
+// sys_is_dir(x1=path) -> w0 (1 if path is an existing directory, else 0)
+.global sys_is_dir
+sys_is_dir:
+    sub x28, x28, #144
+    mov x0, #AT_FDCWD
+    // x1=path
+    mov x2, x28
+    mov x3, #0
+    mov x8, #L64_NEWFSTATAT
+    svc #0
+    cmp x0, #0
+    b.lt 1f
+    ldr w9, [x28, #L64_STAT_MODE_OFF]
+    and w9, w9, #0xf000
+    cmp w9, #0x4000
+    cset w0, eq
+    add x28, x28, #144
+    ret
+1:  mov w0, #0
+    add x28, x28, #144
     ret
 
 .global sys_stat_dev_ino

@@ -172,6 +172,18 @@ sys_mmap_anon:
     mov x0, #-1
 1:  ret
 
+// sys_mprotect_none(x1=addr, x2=len) -> x0 (direct XNU mprotect #74)
+.global sys_mprotect_none
+sys_mprotect_none:
+    mov x0, x1
+    mov x1, x2
+    mov x2, #0
+    movz x16, #74
+    svc #0x80
+    b.cc 1f
+    neg x0, x0
+1:  ret
+
 // sys_release_mem(x1=ptr, x2=len) -> x0 (direct XNU madvise #75, MADV_FREE_REUSABLE=7)
 .global sys_release_mem
 sys_release_mem:
@@ -288,6 +300,25 @@ sys_replace_mode:
     b.ne 2f
 1:  mov w0, #-1
 2:  add x28, x28, #160
+    ret
+
+// sys_is_dir(x1=path) -> w0 (1 if path is an existing directory, else 0)
+.global sys_is_dir
+sys_is_dir:
+    sub x28, x28, #160
+    mov x0, x1
+    mov x1, x28
+    movz x16, #338                    // stat64
+    svc #0x80
+    b.cs 1f
+    ldrh w9, [x28, #4]                // st_mode
+    and w9, w9, #0xf000
+    cmp w9, #0x4000                   // S_IFDIR
+    cset w0, eq
+    add x28, x28, #160
+    ret
+1:  mov w0, #0
+    add x28, x28, #160
     ret
 
 // sys_stat_dev_ino(x1=path, x2=out_16B) -> x0 (file size or -1)

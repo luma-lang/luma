@@ -52,7 +52,7 @@
 .equ TLS_RX_BUF,           10360   // 18432B: rx buffer (10360..28791)
 .equ TLS_UDP_LEN,          28792   // 8B: DTLS datagram buffer len
 .equ TLS_UDP_POS,          28800   // 8B: DTLS datagram buffer pos
-.equ TLS_UDP_BUF,          28808   // 4080B: DTLS datagram buffer (28808..32887)
+.equ TLS_UDP_BUF,          28808   // 3960B: DTLS datagram buffer (28808..32767, fits before TLS_HI_BASE)
 // High region (offset >= 32768; access via add x14, conn, #32768 + (FIELD - 32768))
 .equ TLS_HI_BASE,          32768
 .equ TLS_WRITE_AES_CTX,    33280   // 640B: cached write AES-GCM/CBC key schedule (#538)
@@ -76,6 +76,7 @@
 .equ TLS_DTLS_REPLAY_EPOCH, 34848  // 8B: DTLS anti-replay window epoch (H10)
 .equ TLS_DTLS_REPLAY_MAX,   34856  // 8B: DTLS anti-replay max_seq + 1 (0=empty)
 .equ TLS_DTLS_REPLAY_MASK,  34864  // 8B: DTLS 64-bit sliding anti-replay bitmap
+.equ TLS_DTLS_ST,           34872  // 8B: DTLS reliability state ptr (PR #922, GHSA-4595-mhxg-gfc2)
 
 // Connection flags (TLS_FLAGS)
 .equ TLS_FLAG_SHARED_FD,   1       // bit 0: DTLS conn shares listener fd (#539)
@@ -1667,9 +1668,7 @@ pe_ed25519_sign_raw:
     add sp, sp, #560
     ret
 
-// pe_pem_decode_next(x0=pem_cstr, x1=out, x2=max_len) -> x0=decoded_len, x1=next_pem_ptr (#89)
-// pe_pem_decode(x0=pem_cstr, x1=out, x2=max_len) -> x0=decoded_len
-pe_pem_decode:
+// pe_pem_decode_next(x0=pem_cstr, x1=out, x2=max_len) -> x0=decoded_len, x1=next_pem_ptr (#89, C7 CA bundle)
 pe_pem_decode_next:
     cbz x0, .Lpem_zero
     mov x3, x0
@@ -1687,12 +1686,12 @@ pe_pem_decode_next:
 01: add x3, x3, #1
     b 0b
 02: cmp w9, #'-'
-    b.ne .Lpem_b64
+    b.ne .Lpem_next_b64
 1:  ldrb w9, [x3], #1
     cbz w9, .Lpem_zero
     cmp w9, #10
     b.ne 1b
-.Lpem_b64:
+.Lpem_next_b64:
     mov x4, #0              // out_len
     mov w5, #0              // bitbuf
     mov w6, #0              // nbits
@@ -1790,16 +1789,256 @@ pe_pem_decode_next:
 8:  mov x0, #-1
     ret
 
-// pe_tls_setup_cert(x0=conn, x1=certPem, x2=keyPem) -> x0=0 ok, -1 unsupported key
-// Supports Ed25519 (key_type=0), ECDSA P-256 (key_type=1), RSA (key_type=2) + multi-cert PEM chains (#89)
-// Auto-generates unique RFC 5280 Ed25519 self-signed dev cert with random serial, SHA-1 SKI, CA=FALSE, SAN (#686)
+// pe_memeq(x0=a, x1=b, x2=len) -> x0=0 if equal, nonzero otherwise
+pe_memeq:
+    mov x9, #0
+1:  cbz x2, 2f
+    ldrb w10, [x0], #1
+    ldrb w11, [x1], #1
+    eor w10, w10, w11
+    orr x9, x9, x10
+    sub x2, x2, #1
+    b 1b
+2:  mov x0, x9
+    ret
+
+// pe_der_tlv(x0=ptr, x1=end) -> x0=tag (0..255, or -1 on error), x1=val_ptr, x2=val_len, x3=next_ptr
+pe_der_tlv:
+    cmp x0, x1
+    b.hs .Ldtlv_err
+    ldrb w9, [x0], #1       // tag
+    cmp x0, x1
+    b.hs .Ldtlv_err
+    ldrb w10, [x0], #1      // len byte
+    cmp w10, #0x80
+    b.lo .Ldtlv_len_ok
+    cmp w10, #0x81
+    b.ne 1f
+    cmp x0, x1
+    b.hs .Ldtlv_err
+    ldrb w10, [x0], #1
+    cmp w10, #0x80
+    b.lo .Ldtlv_err
+    b .Ldtlv_len_ok
+1:  cmp w10, #0x82
+    b.ne .Ldtlv_err
+    sub x11, x1, x0
+    cmp x11, #2
+    b.lo .Ldtlv_err
+    ldrb w10, [x0], #1
+    ldrb w12, [x0], #1
+    orr w10, w12, w10, lsl #8
+    cmp w10, #0x100
+    b.lo .Ldtlv_err
+.Ldtlv_len_ok:
+    sub x11, x1, x0
+    uxtw x2, w10
+    cmp x2, x11
+    b.hi .Ldtlv_err
+    mov x1, x0
+    add x3, x0, x2
+    uxtw x0, w9
+    ret
+.Ldtlv_err:
+    mov x0, #-1
+    ret
+
+// .Lpem_has_begin(x0=pem_cstr, x1=begin_hdr) -> x0=1 if a matching BEGIN line exists at BOL, else 0
+.Lpem_has_begin:
+    cbz x0, 8f
+1:  ldrb w9, [x0]
+    cbz w9, 8f
+    mov x10, x0
+    mov x11, x1
+2:  ldrb w12, [x11], #1
+    cbz w12, 3f
+    ldrb w9, [x10], #1
+    cmp w9, w12
+    b.eq 2b
+    b 4f
+3:  ldrb w9, [x10], #1
+    cmp w9, #' '
+    b.eq 3b
+    cmp w9, #'\t'
+    b.eq 3b
+    cmp w9, #'\r'
+    b.eq 3b
+    cmp w9, #'\n'
+    b.ne 4f
+    mov x0, #1
+    ret
+4:  ldrb w9, [x0], #1
+    cbz w9, 8f
+    cmp w9, #'\n'
+    b.ne 4b
+    b 1b
+8:  mov x0, #0
+    ret
+
+// pe_pem_decode(x0=pem_cstr, x1=out, x2=max_len, x3=begin_hdr, x4=end_hdr)
+//   -> x0=decoded_len (>0) | -1 (format/overflow err) | -2 (begin_hdr not found), x1=next_ptr
+pe_pem_decode:
+    cbz x0, .Lpem_notfound
+.Lpem_find:
+    ldrb w9, [x0]
+    cbz w9, .Lpem_notfound
+    mov x10, x0
+    mov x11, x3
+1:  ldrb w12, [x11], #1
+    cbz w12, 2f
+    ldrb w9, [x10], #1
+    cmp w9, w12
+    b.eq 1b
+    b .Lpem_next_line
+2:  ldrb w9, [x10], #1
+    cmp w9, #' '
+    b.eq 2b
+    cmp w9, #'\t'
+    b.eq 2b
+    cmp w9, #'\r'
+    b.eq 2b
+    cmp w9, #'\n'
+    b.ne .Lpem_next_line
+    mov x0, x10
+    b .Lpem_b64
+.Lpem_next_line:
+    ldrb w9, [x0], #1
+    cbz w9, .Lpem_notfound
+    cmp w9, #'\n'
+    b.ne .Lpem_next_line
+    b .Lpem_find
+
+.Lpem_b64:
+    mov x5, #0              // out_len
+    mov w6, #0              // bitbuf
+    mov w7, #0              // nbits
+    mov w8, #0              // pad count
+    mov w13, #0             // qcnt (total base64 + '=' chars)
+    mov w14, #1             // at_bol
+.Lpem_loop:
+    ldrb w9, [x0]
+    cbz w9, .Lpem_err       // EOF without END line
+    cmp w9, #'\n'
+    b.ne 1f
+    add x0, x0, #1
+    mov w14, #1
+    b .Lpem_loop
+1:  cmp w9, #' '
+    b.eq 2f
+    cmp w9, #'\t'
+    b.eq 2f
+    cmp w9, #'\r'
+    b.ne 3f
+2:  add x0, x0, #1
+    mov w14, #0
+    b .Lpem_loop
+3:  cmp w9, #'-'
+    b.ne 4f
+    cbz w14, .Lpem_err      // '-' not at start of line
+    mov x10, x0
+    mov x11, x4
+.Lpem_end_cmp:
+    ldrb w12, [x11], #1
+    cbz w12, .Lpem_end_ws
+    ldrb w9, [x10], #1
+    cmp w9, w12
+    b.ne .Lpem_err
+    b .Lpem_end_cmp
+.Lpem_end_ws:
+    ldrb w9, [x10], #1
+    cmp w9, #' '
+    b.eq .Lpem_end_ws
+    cmp w9, #'\t'
+    b.eq .Lpem_end_ws
+    cmp w9, #'\r'
+    b.eq .Lpem_end_ws
+    cbz w9, .Lpem_finish_eof
+    cmp w9, #'\n'
+    b.eq .Lpem_finish
+    b .Lpem_err
+4:  add x0, x0, #1
+    mov w14, #0
+    cmp w9, #'='
+    b.ne 5f
+    add w8, w8, #1
+    cmp w8, #2
+    b.hi .Lpem_err
+    add w13, w13, #1
+    b .Lpem_loop
+5:  cbnz w8, .Lpem_err      // base64 char after '='
+    cmp w9, #'A'
+    b.lo 6f
+    cmp w9, #'Z'
+    b.hi 6f
+    sub w10, w9, #'A'
+    b 9f
+6:  cmp w9, #'a'
+    b.lo 7f
+    cmp w9, #'z'
+    b.hi 7f
+    sub w10, w9, #71
+    b 9f
+7:  cmp w9, #'0'
+    b.lo 8f
+    cmp w9, #'9'
+    b.hi 8f
+    add w10, w9, #4
+    b 9f
+8:  cmp w9, #'+'
+    b.ne .Lpem_slash
+    mov w10, #62
+    b 9f
+.Lpem_slash:
+    cmp w9, #'/'
+    b.ne .Lpem_err
+    mov w10, #63
+9:  add w13, w13, #1
+    lsl w6, w6, #6
+    orr w6, w6, w10
+    add w7, w7, #6
+    cmp w7, #8
+    b.lo .Lpem_loop
+    sub w7, w7, #8
+    lsr w11, w6, w7
+    cmp x5, x2
+    b.hs .Lpem_err          // overflow (> max_len)
+    strb w11, [x1, x5]
+    add x5, x5, #1
+    b .Lpem_loop
+.Lpem_finish_eof:
+    sub x10, x10, #1
+.Lpem_finish:
+    cbz x5, .Lpem_err       // empty body
+    tst w13, #3
+    b.ne .Lpem_err          // not multiple of 4 base64 chars
+    mov w11, #1
+    lsl w11, w11, w7
+    sub w11, w11, #1
+    tst w6, w11
+    b.ne .Lpem_err          // non-zero padding bits
+    mov x0, x5
+    mov x1, x10             // next_ptr right after END line
+    ret
+.Lpem_notfound:
+    mov x0, #-2
+    mov x1, #0
+    ret
+.Lpem_err:
+    mov x0, #-1
+    mov x1, #0
+    ret
+
+// pe_tls_setup_cert(x0=conn, x1=certPem, x2=keyPem) -> x0=0 (ok) or -1 (err)
+// Strictly validates server PEM/DER Ed25519 cert(s) & PKCS#8 key (GHSA-7p6j-3xgj-8h33),
+// supports multi-cert Ed25519 PEM chains (C7), and auto-generates unique 320B RFC 5280
+// Ed25519 self-signed dev cert with random serial, SHA-1 SKI, CA=FALSE, SAN (#686) when both empty.
 pe_tls_setup_cert:
-    stp x29, x30, [sp, #-80]!
+    stp x29, x30, [sp, #-224]!
     mov x29, sp
     stp x23, x24, [sp, #16]
     stp x25, x26, [sp, #32]
     stp x27, x28, [sp, #48]
-    str xzr, [sp, #64]      // key_der heap ptr (scrubbed on all exit paths)
+    // [sp+64..191]: key_der[128], [sp+192]: next_cert_ptr, [sp+200]: chain_cnt, [sp+208]: extra_der_len
     mov x23, x0             // conn
     mov x24, x1             // certPem
     mov x25, x2             // keyPem
@@ -1811,153 +2050,326 @@ pe_tls_setup_cert:
     str xzr, [x14, #(TLS_CHAIN_PTR - TLS_HI_BASE)]
     str xzr, [x14, #(TLS_CHAIN_CNT - TLS_HI_BASE)]
 
-    // 1. Setup private key (Ed25519, ECDSA P-256, or RSA from PEM; else random Ed25519 seed)
-    cbz x25, .Lsc_rand_ed
-    ldrb w9, [x25]
-    cbz w9, .Lsc_rand_ed
-    mov x0, #4096
-    blr x20
-    cbz x0, .Lsc_key_err
-    mov x27, x0             // key_der buf (4096B — handles up to RSA-4096!)
-    str x27, [sp, #64]
-    mov x0, x25
-    mov x1, x27
-    mov x2, #4096
-    bl pe_pem_decode
-    mov x26, x0             // kder_len
-    cmp x26, #32
-    b.lo .Lsc_key_err
-
-    // Check for Ed25519 OID: 06 03 2b 65 70
-    mov x0, x27
-    mov x1, x26
-    adr x2, .Loid_ed25519
-    mov x3, #5
-    bl .Lmemfind
-    cmp x0, #0
-    b.lt .Lsc_chk_p256
-    // Ed25519 PKCS#8: last 32 bytes are the seed
-    sub x9, x26, #32
-    add x0, x23, #TLS_KEY_PRIV
-    add x1, x27, x9
-    mov x2, #32
-    bl pe_memcpy
-    add x0, x23, #TLS_KEY_PRIV
-    add x1, x23, #TLS_ED_PUB
-    bl pe_ed25519_pub_raw
-    b .Lsc_certs
-
-.Lsc_chk_p256:
-    // Check for P-256 OID (06 08 2a 86 48 ce 3d 03 01 07) + SEC1 prefix (02 01 01 04 20)
-    mov x0, x27
-    mov x1, x26
-    adr x2, .Loid_p256
-    mov x3, #10
-    bl .Lmemfind
-    cmp x0, #0
-    b.lt .Lsc_chk_rsa
-    mov x0, x27
-    mov x1, x26
-    adr x2, .Lsec1_ec_hdr
-    mov x3, #5
-    bl .Lmemfind
-    cmp x0, #0
-    b.lt .Lsc_key_err
-    add x9, x0, #5
-    add x10, x9, #32
-    cmp x10, x26
-    b.hi .Lsc_key_err
-    add x0, x23, #TLS_KEY_PRIV  // store 32B P-256 private scalar BE
-    add x1, x27, x9
-    mov x2, #32
-    bl pe_memcpy
-    add x14, x23, #TLS_HI_BASE
-    mov x10, #1                 // key_type = 1 (ECDSA P-256)
-    str x10, [x14, #(TLS_KEY_TYPE - TLS_HI_BASE)]
-    b .Lsc_certs
-
-.Lsc_chk_rsa:
-    // Try RSA PKCS#1 or PKCS#8 private key (#89)
-    mov x0, #2048
-    blr x20
-    cbz x0, .Lsc_key_err
-    mov x28, x0                 // rsa_key struct (2048B)
-    mov x0, x27
-    mov x1, x26
-    mov x2, x28
-    bl pe_rsa_parse_der
-    cmp x0, #0
-    b.lt .Lsc_key_err
-    add x14, x23, #TLS_HI_BASE
-    str x28, [x14, #(TLS_RSA_KEY_PTR - TLS_HI_BASE)]
-    mov x10, #2                 // key_type = 2 (RSA)
-    str x10, [x14, #(TLS_KEY_TYPE - TLS_HI_BASE)]
-    b .Lsc_certs
-
-.Lsc_rand_ed:
-    add x0, x23, #TLS_KEY_PRIV
-    mov x1, #32
-    bl pe_getrandom
-    cbnz x0, .Lsc_key_err
-    add x0, x23, #TLS_KEY_PRIV
-    add x1, x23, #TLS_ED_PUB
-    bl pe_ed25519_pub_raw
-
-.Lsc_certs:
-    // 2. Decode certificate chain (1 or more PEM certificates, #89)
-    cbz x24, .Lsc_autogen
+    // 0. Use built-in self-signed cert only when both strings are empty
+    mov w9, #0
+    cbz x24, 1f
     ldrb w9, [x24]
-    cbz w9, .Lsc_autogen
+1:  mov w10, #0
+    cbz x25, 2f
+    ldrb w10, [x25]
+2:  orr w11, w9, w10
+    cbz w11, .Lsc_auto
+    cbz w9, .Lsc_fail
+    cbz w10, .Lsc_fail
+
+    // 1. Decode PKCS#8 Ed25519 private key PEM into [sp, #64..191]
+    mov x0, x25
+    add x1, sp, #64
+    mov x2, #128
+    adr x3, .Lpem_hdr_key
+    adr x4, .Lpem_end_key
+    bl pe_pem_decode
+    cmp x0, #0
+    b.lt .Lsc_fail
+
+    // 2. Validate PKCS#8 DER: SEQUENCE { version(0|1), alg(Ed25519), OCTET STRING(04 20 <seed32>), [0]?, [1]? }
+    add x26, sp, #64
+    add x27, x26, x0
+    mov x0, x26
+    mov x1, x27
+    bl pe_der_tlv
+    cmp x0, #0x30
+    b.ne .Lsc_fail
+    cmp x3, x27
+    b.ne .Lsc_fail
+    mov x26, x1             // cur
+    add x27, x1, x2         // seq_end
+
+    // 2a. version: INTEGER 0 or 1
+    mov x0, x26
+    mov x1, x27
+    bl pe_der_tlv
+    cmp x0, #0x02
+    b.ne .Lsc_fail
+    cmp x2, #1
+    b.ne .Lsc_fail
+    ldrb w28, [x1]
+    cmp w28, #1
+    b.hi .Lsc_fail
+    mov x26, x3
+
+    // 2b. privateKeyAlgorithm: SEQUENCE { OID 1.3.101.112 } (exact 5 bytes: 06 03 2b 65 70)
+    mov x0, x26
+    mov x1, x27
+    bl pe_der_tlv
+    cmp x0, #0x30
+    b.ne .Lsc_fail
+    cmp x2, #5
+    b.ne .Lsc_fail
+    mov x26, x3
+    mov x0, x1
+    adr x1, .Led25519_spki_hdr
+    add x1, x1, #2
+    mov x2, #5
+    bl pe_memeq
+    cbnz x0, .Lsc_fail
+
+    // 2c. privateKey: OCTET STRING(34) { 04 20 <32-byte seed> }
+    mov x0, x26
+    mov x1, x27
+    bl pe_der_tlv
+    cmp x0, #0x04
+    b.ne .Lsc_fail
+    cmp x2, #34
+    b.ne .Lsc_fail
+    ldrb w9, [x1, #0]
+    cmp w9, #0x04
+    b.ne .Lsc_fail
+    ldrb w9, [x1, #1]
+    cmp w9, #0x20
+    b.ne .Lsc_fail
+    mov x26, x3
+    add x0, x23, #TLS_KEY_PRIV
+    add x1, x1, #2
+    mov x2, #32
+    bl pe_memcpy
+    add x0, x23, #TLS_KEY_PRIV
+    add x1, x23, #TLS_ED_PUB
+    bl pe_ed25519_pub_raw
+
+    // 2d. Optional attributes [0] (0xA0) and v2 publicKey [1] (0x81)
+    cmp x26, x27
+    b.eq .Lsc_key_ok
+    mov x0, x26
+    mov x1, x27
+    bl pe_der_tlv
+    cmp x0, #0xA0
+    b.ne .Lsc_chk_pub
+    mov x26, x3
+    cmp x26, x27
+    b.eq .Lsc_key_ok
+    mov x0, x26
+    mov x1, x27
+    bl pe_der_tlv
+.Lsc_chk_pub:
+    cmp w28, #1
+    b.ne .Lsc_fail
+    cmp x0, #0x81
+    b.ne .Lsc_fail
+    cmp x2, #33
+    b.ne .Lsc_fail
+    ldrb w9, [x1, #0]
+    cbnz w9, .Lsc_fail
+    cmp x3, x27
+    b.ne .Lsc_fail
+    add x0, x1, #1
+    add x1, x23, #TLS_ED_PUB
+    mov x2, #32
+    bl pe_memeq
+    cbnz x0, .Lsc_fail
+
+.Lsc_key_ok:
+    // 3. Decode leaf X.509 DER cert PEM into conn+TLS_CERT_DER (max 1024 bytes)
+    mov x0, x24
+    add x1, x23, #TLS_CERT_DER
+    mov x2, #1024
+    adr x3, .Lpem_hdr_cert
+    adr x4, .Lpem_end_cert
+    bl pe_pem_decode
+    cmp x0, #0
+    b.lt .Lsc_fail
+    mov x28, x0             // cert_der_len
+    str x1, [sp, #192]      // save next_cert_ptr for optional chain certs
+
+    // 4. Parse leaf X.509 DER and verify Ed25519 SubjectPublicKeyInfo matches TLS_ED_PUB
+    add x0, x23, #TLS_CERT_DER
+    add x27, x0, x28        // cert_end
+    mov x1, x27
+    bl pe_der_tlv           // outer Certificate SEQUENCE
+    cmp x0, #0x30
+    b.ne .Lsc_fail
+    cmp x3, x27
+    b.ne .Lsc_fail
+    add x27, x1, x2         // c_end
+    mov x0, x1
+    mov x1, x27
+    bl pe_der_tlv           // tbsCertificate SEQUENCE
+    cmp x0, #0x30
+    b.ne .Lsc_fail
+    mov x26, x1             // tbs_val
+    add x25, x1, x2         // tbs_end
+    mov x0, x3
+    mov x1, x27
+    bl pe_der_tlv           // signatureAlgorithm SEQUENCE
+    cmp x0, #0x30
+    b.ne .Lsc_fail
+    mov x0, x3
+    mov x1, x27
+    bl pe_der_tlv           // signatureValue BIT STRING
+    cmp x0, #0x03
+    b.ne .Lsc_fail
+    cmp x3, x27
+    b.ne .Lsc_fail
+    cbz x2, .Lsc_fail       // BIT STRING must have >= 1 byte (unused-bits octet)
+    ldrb w9, [x1]
+    cmp w9, #7
+    b.hi .Lsc_fail          // unused-bits must be 0..7
+    cmp x2, #1
+    b.ne 5f
+    cbnz w9, .Lsc_fail      // 1-byte BIT STRING must have 0 unused bits
+
+    // Walk TBSCertificate: optional [0] version, serialNumber (0x02), 4x SEQUENCE, SPKI (0x30), optional [1]/[2]/[3]
+5:  mov x0, x26
+    mov x1, x25
+    bl pe_der_tlv
+    cmp x0, #0xA0
+    b.ne 3f
+    mov x26, x3             // save next_ptr after [0]
+    mov x0, x1
+    add x27, x1, x2         // end of [0]
+    mov x1, x27
+    bl pe_der_tlv           // EXPLICIT INTEGER version (0..2)
+    cmp x0, #0x02
+    b.ne .Lsc_fail
+    cmp x2, #1
+    b.ne .Lsc_fail
+    cmp x3, x27
+    b.ne .Lsc_fail
+    ldrb w9, [x1]
+    cmp w9, #2
+    b.hi .Lsc_fail
+    mov x0, x26
+    mov x1, x25
+    bl pe_der_tlv
+3:  cmp x0, #0x02
+    b.ne .Lsc_fail
+    cbz x2, .Lsc_fail       // serialNumber INTEGER cannot be empty
+    mov x26, x3
+    mov x27, #4
+4:  mov x0, x26
+    mov x1, x25
+    bl pe_der_tlv
+    cmp x0, #0x30
+    b.ne .Lsc_fail
+    mov x26, x3
+    subs x27, x27, #1
+    b.ne 4b
+    mov x0, x26
+    mov x1, x25
+    bl pe_der_tlv           // subjectPublicKeyInfo SEQUENCE
+    cmp x0, #0x30
+    b.ne .Lsc_fail
+    cmp x2, #42
+    b.ne .Lsc_fail
+    mov x26, x1             // spki_val
+    mov x27, x3             // spki_next
+    mov x0, x26
+    adr x1, .Led25519_spki_hdr
+    mov x2, #10
+    bl pe_memeq
+    cbnz x0, .Lsc_fail
+    add x0, x26, #10
+    add x1, x23, #TLS_ED_PUB
+    mov x2, #32
+    bl pe_memeq
+    cbnz x0, .Lsc_fail
+
+    // Validate optional trailing TBSCertificate fields ([1]=0x81, [2]=0x82, [3]=0xA3) in order up to tbs_end
+    mov x26, #0             // last_tag
+6:  cmp x27, x25
+    b.eq 7f
+    mov x0, x27
+    mov x1, x25
+    bl pe_der_tlv
+    cmp x0, x26
+    b.le .Lsc_fail          // also rejects x0 == -1
+    cmp x0, #0x81
+    b.eq 8f
+    cmp x0, #0x82
+    b.eq 8f
+    cmp x0, #0xA3
+    b.ne .Lsc_fail
+8:  mov x26, x0
+    mov x27, x3
+    b 6b
+7:  str x28, [x23, #TLS_CERT_LEN]
+
+    // 5. Optional intermediate CA certs in PEM chain (C7): only allocate chain_buf if another cert follows
+    ldr x0, [sp, #192]
+    adr x1, .Lpem_hdr_cert
+    bl .Lpem_has_begin
+    cbz x0, .Lsc_ok
     mov x0, #32768
     blr x20
-    cbz x0, .Lsc_key_err
+    cbz x0, .Lsc_fail
     mov x26, x0             // chain_buf
-    mov x27, #0             // chain_off
-    mov x28, #0             // chain_cnt
-.Lsc_cert_lp:
-    mov x9, #32764
-    cmp x27, x9
-    b.hs .Lsc_cert_done
-    mov x0, x24
-    add x1, x26, x27
-    add x1, x1, #4          // DER bytes right after u32 len
-    sub x2, x9, x27
-    bl pe_pem_decode_next
-    cbz x0, .Lsc_cert_done
-    mov x24, x1             // advance pem_ptr
-    str w0, [x26, x27]      // store u32 cert_len
-    // Also copy first cert into inline TLS_CERT_DER if <= 1024B for SSL2/backwards compat
-    cbnz x28, 25f
-    cmp x0, #1024
-    b.hi 25f
-    str x0, [x23, #TLS_CERT_LEN]
-    stp x0, xzr, [sp, #-16]!
-    add x0, x23, #TLS_CERT_DER
+    // Store validated leaf cert as entry 0
+    str w28, [x26, #0]
+    add x0, x26, #4
+    add x1, x23, #TLS_CERT_DER
+    mov x2, x28
+    bl pe_memcpy
+    add x27, x28, #4        // chain_off
+    mov x9, #1
+    str x9, [sp, #200]      // chain_cnt = 1
+.Lsc_chain_lp:
+    ldr x9, [sp, #200]
+    cmp x9, #16
+    b.hs .Lsc_chain_done
+    mov x10, #32764
+    cmp x27, x10
+    b.hs .Lsc_chain_done
+    ldr x0, [sp, #192]
     add x1, x26, x27
     add x1, x1, #4
-    ldr x2, [sp]
-    bl pe_memcpy
-    ldp x0, xzr, [sp], #16
-25: add x27, x27, #4
-    add x27, x27, x0
-    add x28, x28, #1
-    cmp x28, #16
-    b.lo .Lsc_cert_lp
-.Lsc_cert_done:
-    cbz x28, .Lsc_autogen
+    sub x2, x10, x27
+    adr x3, .Lpem_hdr_cert
+    adr x4, .Lpem_end_cert
+    bl pe_pem_decode
+    cmn x0, #2              // no more BEGIN CERTIFICATE blocks
+    b.eq .Lsc_chain_done
+    cmp x0, #0
+    b.lt .Lsc_fail          // malformed extra PEM cert
+    str x1, [sp, #192]      // advance next_cert_ptr
+    str x0, [sp, #208]      // save der_len
+    // Verify canonical outer DER SEQUENCE with no trailing bytes
+    add x25, x26, x27
+    add x25, x25, #4
+    add x1, x25, x0
+    mov x0, x25
+    bl pe_der_tlv
+    cmp x0, #0x30
+    b.ne .Lsc_fail
+    ldr x9, [sp, #208]
+    add x10, x25, x9
+    cmp x3, x10
+    b.ne .Lsc_fail
+    str w9, [x26, x27]
+    add x27, x27, #4
+    add x27, x27, x9
+    ldr x10, [sp, #200]
+    add x10, x10, #1
+    str x10, [sp, #200]
+    b .Lsc_chain_lp
+.Lsc_chain_done:
     add x14, x23, #TLS_HI_BASE
     str x26, [x14, #(TLS_CHAIN_PTR - TLS_HI_BASE)]
-    str x28, [x14, #(TLS_CHAIN_CNT - TLS_HI_BASE)]
+    ldr x9, [sp, #200]
+    str x9, [x14, #(TLS_CHAIN_CNT - TLS_HI_BASE)]
+.Lsc_ok:
     mov x0, #0
     b .Lsc_ret
 
-.Lsc_autogen:
-    // Only auto-generate an Ed25519 dev cert when using an Ed25519 key (key_type == 0, #89)
-    add x14, x23, #TLS_HI_BASE
-    ldr x9, [x14, #(TLS_KEY_TYPE - TLS_HI_BASE)]
-    cbnz x9, .Lsc_key_err
+.Lsc_auto:
     // Auto-build 320-byte RFC 5280 Ed25519 self-signed dev cert (#686):
-    //   unique 20B random serial, SHA-1(ed_pub) SKI, CA=FALSE, SAN(localhost, 127.0.0.1, ::1)
+    //   unique 20B random serial, SHA-1(ed_pub) SKI, CA=FALSE, SAN(localhost, 127.0.0.1, ::1), CN=luma
+    add x0, x23, #TLS_KEY_PRIV
+    mov x1, #32
+    bl pe_getrandom
+    cbnz x0, .Lsc_fail
+    add x0, x23, #TLS_KEY_PRIV
+    add x1, x23, #TLS_ED_PUB
+    bl pe_ed25519_pub_raw
     add x26, x23, #TLS_CERT_DER
     mov w9, #0x30
     strb w9, [x26, #0]
@@ -1975,7 +2387,7 @@ pe_tls_setup_cert:
     add x0, x26, #14
     mov x1, #20
     bl pe_getrandom
-    cbnz x0, .Lsc_key_err
+    cbnz x0, .Lsc_fail
     ldrb w9, [x26, #14]
     and w9, w9, #0x3f
     orr w9, w9, #0x40
@@ -2006,31 +2418,43 @@ pe_tls_setup_cert:
     mov x0, #0
     b .Lsc_ret
 
-.Lsc_key_err:
-    mov x0, #-1
-.Lsc_ret:
-    mov x24, x0
-    ldr x0, [sp, #64]
-    cbz x0, 9f
+.Lsc_fail:
+    cbz x23, 9f
+    add x14, x23, #TLS_HI_BASE
+    str xzr, [x14, #(TLS_CHAIN_PTR - TLS_HI_BASE)]
+    str xzr, [x14, #(TLS_CHAIN_CNT - TLS_HI_BASE)]
+    add x0, x23, #TLS_KEY_PRIV
     mov w1, #0
-    mov x2, #4096
+    mov x2, #1096
     bl pe_memset
-9:  mov x0, x24
+9:  mov x0, #-1
+.Lsc_ret:
+    mov x24, x0             // preserve return value across pe_memset
+    add x0, sp, #64
+    mov w1, #0
+    mov x2, #128
+    bl pe_memset
+    mov x0, x24
     ldp x27, x28, [sp, #48]
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
-    ldp x29, x30, [sp], #80
+    ldp x29, x30, [sp], #224
     ret
 
-.Loid_ed25519:
-    .byte 0x06,0x03,0x2b,0x65,0x70
-.Loid_p256:
-    .byte 0x06,0x08,0x2a,0x86,0x48,0xce,0x3d,0x03,0x01,0x07
+.Lpem_hdr_cert:
+    .asciz "-----BEGIN CERTIFICATE-----"
+.Lpem_end_cert:
+    .asciz "-----END CERTIFICATE-----"
+.Lpem_hdr_key:
+    .asciz "-----BEGIN PRIVATE KEY-----"
+.Lpem_end_key:
+    .asciz "-----END PRIVATE KEY-----"
+.Led25519_spki_hdr:
+    .byte 0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x03,0x21,0x00
 .Loid_rsa:
     .byte 0x06,0x09,0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x01
-.Lsec1_ec_hdr:
-    .byte 0x02,0x01,0x01,0x04,0x20
-// RFC 5280 Ed25519 self-signed X.509 v3 dev TBS template (242B, CA=FALSE, SAN=localhost/127.0.0.1/::1, #686)
+.p2align 2
+// RFC 5280 Ed25519 self-signed X.509 v3 dev TBS template (242B, CA=FALSE, SAN=localhost/127.0.0.1/::1, CN=luma, #686)
 .Lx509_tbs_tmpl:
     .byte 0x30,0x81,0xef,0xa0,0x03,0x02,0x01,0x02,0x02,0x14,0x41,0x00,0x00,0x00,0x00,0x00
     .byte 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x30,0x05

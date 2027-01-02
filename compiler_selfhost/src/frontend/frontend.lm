@@ -3892,6 +3892,23 @@ function arrEndSlot(ir: i64[], sb: i64): i64 {
     return baseSlot + arrSlotCount(ir, arrLen, elemTy) - 1;
 }
 
+function copyFixedArray(ir: i64[], destBase: i64, srcBase: i64, count: i64, elem: i64) {
+    const slots = arrSlotCount(ir, count, elem);
+    const curTgt = ir[ST_TARGET()];
+    if (curTgt == TGT_LINUX_A64() || curTgt == TGT_MACOS_A64() || curTgt == TGT_WIN_A64() ||
+        curTgt == TGT_LINUX_X64() || curTgt == TGT_MACOS_X64() || curTgt == TGT_WIN_X64()) {
+        const byteLen = count << elementShift(elementWidth(ir, elem));
+        emitIR(ir, OP_LEA_SLOT(), destBase + slots - 1, -slots);
+        emitIR(ir, OP_LEA_SLOT(), srcBase + slots - 1, -slots);
+        emitIR(ir, OP_RECORD_COPY(), byteLen, 0);
+    } else {
+        for (let j = 0; j < slots; j += 1) {
+            emitIR(ir, OP_LOAD(), srcBase + j, 0);
+            emitIR(ir, OP_STORE(), destBase + j, 0);
+        }
+    }
+}
+
 function reserveSymbol(ir: i64[]): i64 {
     const idx = ir[ST_SYM_CNT()];
     if (idx >= SYM_MAX(ir)) {
@@ -4039,7 +4056,8 @@ function pushSlicePair(ir: i64[], sb: i64) {
     const flags = ir[sb + 2];
     if ((flags & 4) != 0) {
         // Fixed stack array -> LEA(endSlot), arrLen
-        emitIR(ir, OP_LEA_SLOT(), arrEndSlot(ir, sb), 0);
+        const nSlots = arrSlotCount(ir, ir[sb + 6], ir[sb + 7]);
+        emitIR(ir, OP_LEA_SLOT(), arrEndSlot(ir, sb), -nSlots);
         emitIR(ir, OP_PUSH_INT(), ir[sb + 6], 0);
     } else {
         if ((flags & 256) != 0) {
@@ -8405,7 +8423,7 @@ function parseArrayInit(ir: i64[], mem: u8[], sb: i64, reuse: bool) {
         emitIR(ir, OP_PUSH_INT(), cnt, 0);
         emitIR(ir, OP_LT(), 0, 0);
         emitIR(ir, OP_JZ(), lEnd, 0);
-        emitIR(ir, OP_LEA_SLOT(), endSlot, 0);
+        emitIR(ir, OP_LEA_SLOT(), endSlot, -nSlots);
         emitIR(ir, OP_PUSH_INT(), cnt, 0);
         emitIR(ir, OP_LOAD(), idxSlot, 0);
         emitIR(ir, OP_LOAD(), valSlot, 0);
@@ -8448,7 +8466,7 @@ function parseArrayInit(ir: i64[], mem: u8[], sb: i64, reuse: bool) {
     // Element 0 is already on stack; save to tmp then store into a[0]
     const tmpSlot = allocSlots(ir, 1);
     emitIR(ir, OP_STORE(), tmpSlot, 0);
-    emitIR(ir, OP_LEA_SLOT(), endSlot, 0);
+    emitIR(ir, OP_LEA_SLOT(), endSlot, -nSlots);
     emitIR(ir, OP_PUSH_INT(), cnt, 0);
     emitIR(ir, OP_PUSH_INT(), 0, 0);
     emitIR(ir, OP_LOAD(), tmpSlot, 0);
@@ -8458,7 +8476,7 @@ function parseArrayInit(ir: i64[], mem: u8[], sb: i64, reuse: bool) {
     while (peekK(ir) == TK_COMMA()) {
         adv(ir);
         if (peekK(ir) == TK_RBRACK()) { break; }
-        emitIR(ir, OP_LEA_SLOT(), endSlot, 0);
+        emitIR(ir, OP_LEA_SLOT(), endSlot, -nSlots);
         emitIR(ir, OP_PUSH_INT(), cnt, 0);
         emitIR(ir, OP_PUSH_INT(), idx, 0);
         scalarExpr(ir, mem, elemTy);
@@ -8794,6 +8812,10 @@ function parseVarDecl(ir: i64[], mem: u8[], isMutIn: i64, isUnsafe: i64) {
             if ((ir[fromSlot + 2] & 4) != 0) {
                 const count = ir[fromSlot + 6];
                 const elem = ir[fromSlot + 7];
+                if (spec != TY_VOID() && (annArrLen != count || annBase != elem)) {
+                    reportAt(ir, mem, p, "error[E0401]: type mismatch in variable initialization");
+                    println("  help: align variable type annotation and initializer value");
+                }
                 const slots = arrSlotCount(ir, count, elem);
                 const dest = SYM_BASE(ir) + reserveSymbol(ir) * 8;
                 ir[dest] = p;
@@ -8804,10 +8826,7 @@ function parseVarDecl(ir: i64[], mem: u8[], isMutIn: i64, isUnsafe: i64) {
                 ir[dest + 5] = ln;
                 ir[dest + 6] = count;
                 ir[dest + 7] = elem;
-                for (let j = 0; j < slots; j += 1) {
-                    emitIR(ir, OP_LOAD(), ir[fromSlot + 4] + j, 0);
-                    emitIR(ir, OP_STORE(), ir[dest + 4] + j, 0);
-                }
+                copyFixedArray(ir, ir[dest + 4], ir[fromSlot + 4], count, elem);
                 adv(ir);
                 return;
             }
@@ -9636,12 +9655,30 @@ function parseStmtOpt(ir: i64[], mem: u8[], needSemi: bool) {
             }
             // C-style `for (let i[:T] = init; cond; step)`
             let varTy = TY_VOID();
-            if (peekK(ir) == TK_COLON()) { varTy = parseTypeSpec(ir, mem) & 255; }
+            ir[ST_DECL_ARR_LEN()] = 0;
+            if (peekK(ir) == TK_COLON()) {
+                const specPos = peekPos(ir);
+                const spec = parseTypeSpec(ir, mem);
+                const arrLen = ir[ST_DECL_ARR_LEN()];
+                ir[ST_DECL_ARR_LEN()] = 0;
+                if (spec <= 0 || spec >= 256 || arrLen != 0 || spec == TY_VEC() || spec == TY_SB()) {
+                    if (ir[ST_ERR_CNT()] == 0) {
+                        reportFixedLimit(ir, mem, specPos, "error[E0501]: non-scalar type in for loop initializer");
+                    }
+                    return;
+                }
+                varTy = spec;
+            }
             expectTok(ir, mem, TK_ASSIGN(), "error[E0002]: expected '=' in for loop initializer");
             const initLine = peekLine(ir);
             let initTy = TY_VOID();
             if (varTy != TY_VOID()) {
-                initTy = scalarExpr(ir, mem, varTy);
+                const resCtx = resultTable(ir) + 35;
+                const prevRes = ir[resCtx];
+                if (isResult(varTy)) { ir[resCtx] = varTy; }
+                if (callable(varTy) || optional(varTy)) { initTy = typedExpr(ir, mem, varTy); }
+                else { initTy = scalarExpr(ir, mem, varTy); }
+                if (isResult(varTy)) { ir[resCtx] = prevRes; }
                 if (isIntTy(varTy) && isIntTy(initTy) && ir[ST_IR_CNT()] > 0) {
                     const literal = IR_BASE(ir) + (ir[ST_IR_CNT()] - 1) * 3;
                     if (ir[literal] == OP_PUSH_INT() && ir[literal + 2] == 1 && !literalFits(ir[literal + 1], initTy, varTy)) {
@@ -9657,8 +9694,18 @@ function parseStmtOpt(ir: i64[], mem: u8[], needSemi: bool) {
                         "align variable type annotation and initializer value");
                 }
             } else {
+                const initPos = peekPos(ir);
                 initTy = parseExpr(ir, mem);
+                if (initTy < 0 || initTy >= 256 || initTy == TY_VEC() || initTy == TY_SB()) {
+                    if (ir[ST_ERR_CNT()] == 0) {
+                        reportFixedLimit(ir, mem, initPos, "error[E0501]: non-scalar initializer in for loop");
+                    }
+                    return;
+                }
                 varTy = initTy;
+            }
+            if (ir[ST_ERR_CNT()] == 0 && varTy >= TY_STRUCT_BASE() && varTy < 256 && recordTarget(ir)) {
+                snapshotRecord(ir, varTy);
             }
             const sid = addSymFull(ir, vp, vl, (varTy << 5) | isMut, vln);
             emitIR(ir, OP_STORE(), ir[SYM_BASE(ir) + sid * 8 + 4], 0);
@@ -10209,8 +10256,31 @@ function parseStmtOpt(ir: i64[], mem: u8[], needSemi: bool) {
                 } else {
                     reportErr(ir, "E0401", "invalid container assignment", "assign a container of the same type", ln);
                 }
-            } else if (op == TK_ASSIGN() && (ir[sb + 2] & 4) != 0 && peekK(ir) == TK_LBRACK()) {
-                parseArrayInit(ir, mem, sb, true);
+            } else if ((ir[sb + 2] & 4) != 0) {
+                if (op != TK_ASSIGN()) {
+                    reportErr(ir, "E0401", "cannot compound-assign to a fixed array", "index an element or assign a matching array", ln);
+                    if (op != TK_PLUSPLUS() && op != TK_MINMIN()) { parseExpr(ir, mem); emitIR(ir, OP_POP(), 0, 0); }
+                } else if (peekK(ir) == TK_LBRACK()) {
+                    parseArrayInit(ir, mem, sb, true);
+                } else if (peekK(ir) == TK_IDENT() &&
+                           (peekNextK(ir) == TK_SEMI() || peekNextK(ir) == TK_RPAREN() || peekNextK(ir) == TK_RBRACE())) {
+                    const source = findSym(ir, mem, peekPos(ir), peekLen(ir));
+                    if (source >= 0) {
+                        const src = SYM_BASE(ir) + source * 8;
+                        if ((ir[src + 2] & 4) != 0 && ir[src + 6] == ir[sb + 6] && ir[src + 7] == ir[sb + 7]) {
+                            copyFixedArray(ir, ir[sb + 4], ir[src + 4], ir[sb + 6], ir[sb + 7]);
+                        } else {
+                            reportErr(ir, "E0401", "type mismatch in variable assignment", "assign an array of the same element type and length", ln);
+                        }
+                    } else {
+                        reportErr(ir, "E0301", "undefined identifier", "declare the variable before assigning it", ln);
+                    }
+                    adv(ir);
+                } else {
+                    reportErr(ir, "E0401", "type mismatch in variable assignment", "assign an array of the same element type and length", ln);
+                    parseExpr(ir, mem);
+                    emitIR(ir, OP_POP(), 0, 0);
+                }
             } else if (op == TK_ASSIGN()) {
                 const rhs = ir[ST_TOK_POS()];
                 scalarExpr(ir, mem, vty);

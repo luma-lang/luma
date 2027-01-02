@@ -29,6 +29,13 @@ export function hostBytesToStr(buf: u8[], off: i64, len: i64): str {
     return sb.toString();
 }
 
+// Return 1 on verified chdir success, -1 on verified failure, or 0 to let the
+// caller perform `os.chdir` and verify via the sentinel probe (shared 64-bit
+// hosts compile under both full and self-hosted seeds with differing return types).
+export function hostChdir(path: str): i64 {
+    return 0;
+}
+
 function hostLoadTier(mem: u8[], fileArgIdx: i64[], flagsPacked: i64, maxSrc: i64): i64 {
     let scratch = Vec<u8>.zeroed(maxSrc + 1040);
     hostWriteCwdTail(scratch, maxSrc);

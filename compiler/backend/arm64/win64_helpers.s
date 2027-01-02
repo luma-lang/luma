@@ -1522,15 +1522,15 @@ a64_win_emit_sync_op:
 .Lwso_disp_def:
     WORD_PAIR 0xD2800000, 0xD65F03C0        # mov x0, #0 ; ret
 
-    # op 0: spawn(x1=fn, x2=arg, x3=extra_args_ptr_or_0) -> x0=tcb ([0]=fn, [8]=arg, [16]=ret, [24]=hThread, [32]=has_multi, [40..80]=args0..5)
+    # op 0: spawn(x1=fn, x2=arg_or_nwords, x3=args_buf_or_0) -> x0=tcb ([0]=fn, [8]=arg, [16]=ret, [24]=hThread)
     mov edi, dword ptr [rbp - 4]; mov rsi, qword ptr [rip + g_code_len]; call a64_patch_b19
     WORDS
     .long 0xA9BD53F3         # stp x19, x20, [sp, #-48]!
     .long 0xA9015BF5         # stp x21, x22, [sp, #16]
     .long 0xA9027BFD         # stp x29, x30, [sp, #32]
     .long 0xAA0103F4         # mov x20, x1 (fn)
-    .long 0xAA0203F5         # mov x21, x2 (arg)
-    .long 0xAA0303F6         # mov x22, x3 (extra_args_ptr or 0)
+    .long 0xAA0203F5         # mov x21, x2 (arg or nwords)
+    .long 0xAA0303F6         # mov x22, x3 (args_buf_ptr or 0)
     WORDS_END
     call .Lw64_emit_valloc_page
     xor edi, edi; call a64_emit_cbz_ph; mov r12, rax # cbz x0, sp_fail
@@ -1540,19 +1540,26 @@ a64_win_emit_sync_op:
     .long 0xF9000675         # str x21, [x19, #8]
     .long 0xF9000A7F         # str xzr, [x19, #16]
     .long 0xF9000E7F         # str xzr, [x19, #24]
-    .long 0xF900127F         # str xzr, [x19, #32] (has_multi = 0)
-    # Copy multi-arg async buffer [x22+0..40] into [x19+40..80] if x22 != 0
-    .long 0xB4000136         # cbz x22, +36 (skip multi-arg copy)
-    .long 0xD2800029         # mov x9, #1
-    .long 0xF9001269         # str x9, [x19, #32] (has_multi = 1)
-    .long 0xA9402AC9         # ldp x9, x10, [x22, #0]
-    .long 0xA902AA69         # stp x9, x10, [x19, #40]
-    .long 0xA9412AC9         # ldp x9, x10, [x22, #16]
-    .long 0xA903AA69         # stp x9, x10, [x19, #56]
-    .long 0xA9422AC9         # ldp x9, x10, [x22, #32]
-    .long 0xA904AA69         # stp x9, x10, [x19, #72]
-    .long 0xD2800000         # mov x0, #0 (lpThreadAttributes = NULL)
-    .long 0xD2800001         # mov x1, #0 (dwStackSize = 0)
+    WORDS_END
+    # If x22 != 0, copy x21 words (<= 468) from [x22] into [x19 + 352] and set tcb.arg = x19 + 352
+    mov edi, 22; call a64_emit_cbz_ph; mov r15, rax # cbz x22, .copy_done
+    mov edi, 0xF10752BF; call a64_emit32    # cmp x21, #468
+    mov edi, 8; call a64_emit_bcond_ph; mov dword ptr [rbp - 88], eax # b.hi sp_free
+    WORDS
+    .long 0x91058269         # add x9, x19, #352
+    .long 0xF9000669         # str x9, [x19, #8] (tcb.arg = &tcb.args[0])
+    .long 0xAA1603EA         # mov x10, x22 (src)
+    .long 0xAA1503EB         # mov x11, x21 (cnt)
+    .long 0xB40000AB         # cbz x11, +20 (.copy_done)
+    .long 0xF840854C         # ldr x12, [x10], #8
+    .long 0xF800852C         # str x12, [x9], #8
+    .long 0xD100056B         # sub x11, x11, #1
+    .long 0x17FFFFFC         # b -16
+    WORDS_END
+    mov edi, r15d; mov rsi, qword ptr [rip + g_code_len]; call a64_patch_b19
+    WORDS
+    .long 0xD2800000         # lpThreadAttributes = 0
+    .long 0xD2800001         # dwStackSize = 0
     WORDS_END
     mov r13, qword ptr [rip + g_code_len]
     WORD_PAIR 0x10000002, 0xAA1303E3        # adr x2, .tramp (patched below) ; mov x3, x19 (tcb)
@@ -1582,11 +1589,6 @@ a64_win_emit_sync_op:
     .long 0xAA0003F3         # mov x19, x0
     .long 0xF9400660         # ldr x0, [x19, #8] (arg)
     .long 0xF9400269         # ldr x9, [x19, #0] (fn)
-    .long 0xF940126A         # ldr x10, [x19, #32] (has_multi)
-    .long 0xB400008A         # cbz x10, +16
-    .long 0xA9428660         # ldp x0, x1, [x19, #40]
-    .long 0xA9438E62         # ldp x2, x3, [x19, #56]
-    .long 0xA9449664         # ldp x4, x5, [x19, #72]
     .long 0xD63F0120         # blr x9
     .long 0xF9000A60         # str x0, [x19, #16] (ret)
     .long 0xA8C17BF3         # ldp x19, x30, [sp], #16
@@ -1594,6 +1596,7 @@ a64_win_emit_sync_op:
     WORDS_END
     # sp_free:
     mov edi, r14d; mov rsi, qword ptr [rip + g_code_len]; call a64_patch_b19
+    mov edi, dword ptr [rbp - 88]; mov rsi, qword ptr [rip + g_code_len]; call a64_patch_b19
     call .Lw64_emit_vfree_x19
     # sp_fail:
     mov edi, r12d; mov rsi, qword ptr [rip + g_code_len]; call a64_patch_b19

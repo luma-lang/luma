@@ -7,11 +7,16 @@ SEC_TEXT
 .global a64_emit32
 a64_emit32:
     mov rax, qword ptr [rip + g_code_len]
+    cmp rax, CODE_BUF_CAP - 4
+    ja .La64_code_full
     mov rcx, qword ptr [rip + g_code_buf]
     mov dword ptr [rcx + rax], edi
     add rax, 4
     mov qword ptr [rip + g_code_len], rax
     ret
+
+.La64_code_full:
+    call fatal_code_too_large
 
 .equ A64_RO_HT_CAP,         4096
 .equ A64_RO_HT_MASK,        4095
@@ -103,6 +108,10 @@ a64_add_rodata:
 
 .Laro_miss:
     mov rbx, qword ptr [rip + g_rodata_len]
+    mov rcx, RODATA_BUF_CAP
+    sub rcx, rbx
+    cmp r12, rcx
+    jae .La64_rodata_full
     mov rax, qword ptr [rip + g_rodata_buf]
     lea rdi, [rax + rbx]
     mov rsi, r13
@@ -172,6 +181,10 @@ a64_add_rodata_fn_name:
     ret
 .Larf_direct:
     mov r8, qword ptr [rip + g_rodata_len]
+    mov rcx, RODATA_BUF_CAP
+    sub rcx, r8
+    cmp rsi, rcx
+    jae .La64_rodata_full
     mov r9, qword ptr [rip + g_rodata_buf]
     lea r10, [r9 + r8]
     xor ecx, ecx
@@ -191,6 +204,9 @@ a64_add_rodata_fn_name:
     mov qword ptr [rip + g_rodata_len], rax
     mov rax, r8
     ret
+
+.La64_rodata_full:
+    call fatal_rodata_too_large
 
 # a64_patch_b26(edi=insn_off, esi=target_off): patch B or BL imm26
 .global a64_patch_b26
@@ -240,12 +256,23 @@ a64_patch_b19:
 # program that could be larger takes ADRP + ADD.
 .global a64_emit_fn_addr
 a64_emit_fn_addr:
+    mov edx, PATCH_CALL_FN
+    jmp a64_emit_addr_patched
+
+# a64_emit_async_thunk_addr(edi=rd, esi=fn_idx): rd = address of fn_idx's async thunk.
+.global a64_emit_async_thunk_addr
+a64_emit_async_thunk_addr:
+    mov edx, PATCH_ASYNC_THUNK
+
+a64_emit_addr_patched:
     push rbx
     push r12
+    push r13
     mov ebx, edi
     mov r12d, esi
+    mov r13d, edx
     mov rdi, qword ptr [rip + g_code_len]
-    mov esi, PATCH_CALL_FN
+    mov esi, r13d
     mov edx, r12d
     call patch_add_plain
     mov edi, 0x10000000
@@ -262,7 +289,8 @@ a64_emit_fn_addr:
     or edi, ebx
     or edi, 0x91000000                      # add rd, rd, #lo12
     call a64_emit32
-2:  pop r12
+2:  pop r13
+    pop r12
     pop rbx
     ret
 

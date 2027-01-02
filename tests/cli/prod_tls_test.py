@@ -975,6 +975,7 @@ def make_x509_ed25519_pem(
     ip_sans: tuple[bytes, ...] = (),
     uri_sans: tuple[str, ...] = (),
     extra_exts: tuple[tuple[bytes, bool, bytes], ...] = (),
+    bc_val_override: bytes | None = None,
     serial: int = 1,
 ) -> str:
     alg_ed = _der_tlv(0x30, _der_tlv(0x06, b"\x2b\x65\x70"))
@@ -988,7 +989,7 @@ def make_x509_ed25519_pem(
         bc_inner += _der_tlv(0x01, b"\xff")
         if pathlen is not None:
             bc_inner += _der_int(pathlen)
-    bc_val = _der_tlv(0x30, bc_inner)
+    bc_val = bc_val_override if bc_val_override is not None else _der_tlv(0x30, bc_inner)
     exts.append(_der_tlv(0x30, _der_tlv(0x06, b"\x55\x1d\x13") + _der_tlv(0x01, b"\xff") + _der_tlv(0x04, bc_val)))
     # SubjectAltName (2.5.29.17)
     if dns_sans or ip_sans or uri_sans:
@@ -1405,6 +1406,76 @@ def test_phase4_tls_peer_auth(td: str):
         extra_exts=((b"\x2a\x03\x04\x05", True, b"\x05\x00"),),
         serial=22,
     )
+    # DA4-3 #2/#3: KeyUsage, ExtendedKeyUsage, and strict BasicConstraints DER checks
+    inter_no_certsign_pem = make_x509_ed25519_pem(
+        subject_cn="Luma NoCertSign Inter CA",
+        issuer_cn="Luma Auth Root CA",
+        subj_pub=ed25519_pub(inter_seed),
+        issuer_seed=root_seed,
+        is_ca=True,
+        extra_exts=((b"\x55\x1d\x0f", True, _der_tlv(0x03, b"\x07\x80")),),  # KeyUsage: digitalSignature only
+        serial=23,
+    )
+    leaf_inter_no_certsign_pem = make_x509_ed25519_pem(
+        subject_cn="localhost",
+        issuer_cn="Luma NoCertSign Inter CA",
+        subj_pub=ed25519_pub(leaf_seed),
+        issuer_seed=inter_seed,
+        dns_sans=("localhost",),
+        serial=24,
+    ) + inter_no_certsign_pem
+    inter_certsign_pem = make_x509_ed25519_pem(
+        subject_cn="Luma CertSign Inter CA",
+        issuer_cn="Luma Auth Root CA",
+        subj_pub=ed25519_pub(inter_seed),
+        issuer_seed=root_seed,
+        is_ca=True,
+        extra_exts=((b"\x55\x1d\x0f", True, _der_tlv(0x03, b"\x02\x04")),),  # KeyUsage: keyCertSign
+        serial=25,
+    )
+    leaf_inter_certsign_pem = make_x509_ed25519_pem(
+        subject_cn="localhost",
+        issuer_cn="Luma CertSign Inter CA",
+        subj_pub=ed25519_pub(leaf_seed),
+        issuer_seed=inter_seed,
+        dns_sans=("localhost",),
+        serial=26,
+    ) + inter_certsign_pem
+    leaf_eku_client_only_pem = make_x509_ed25519_pem(
+        subject_cn="localhost",
+        issuer_cn="Luma Auth Root CA",
+        subj_pub=ed25519_pub(leaf_seed),
+        issuer_seed=root_seed,
+        dns_sans=("localhost",),
+        extra_exts=((b"\x55\x1d\x25", True, _der_tlv(0x30, _der_tlv(0x06, b"\x2b\x06\x01\x05\x05\x07\x03\x02"))),),
+        serial=27,
+    )
+    leaf_eku_server_pem = make_x509_ed25519_pem(
+        subject_cn="localhost",
+        issuer_cn="Luma Auth Root CA",
+        subj_pub=ed25519_pub(leaf_seed),
+        issuer_seed=root_seed,
+        dns_sans=("localhost",),
+        extra_exts=((b"\x55\x1d\x25", False, _der_tlv(0x30, _der_tlv(0x06, b"\x2b\x06\x01\x05\x05\x07\x03\x01"))),),
+        serial=28,
+    )
+    inter_bad_bc_pem = make_x509_ed25519_pem(
+        subject_cn="Luma BadBC Inter CA",
+        issuer_cn="Luma Auth Root CA",
+        subj_pub=ed25519_pub(inter_seed),
+        issuer_seed=root_seed,
+        is_ca=True,
+        bc_val_override=_der_tlv(0x30, _der_tlv(0x01, b"\xff") + b"\x02\x02\x00"),  # truncated pathLenConstraint
+        serial=29,
+    )
+    leaf_bad_bc_inter_pem = make_x509_ed25519_pem(
+        subject_cn="localhost",
+        issuer_cn="Luma BadBC Inter CA",
+        subj_pub=ed25519_pub(leaf_seed),
+        issuer_seed=inter_seed,
+        dns_sans=("localhost",),
+        serial=30,
+    ) + inter_bad_bc_pem
 
     def wp(name: str, text: str) -> str:
         p = os.path.join(td, name)
@@ -1438,6 +1509,11 @@ def test_phase4_tls_peer_auth(td: str):
         ("tld-wildcard-rejected", leaf_tld_wildcard_pem, leaf_key_path, "bank.com", ca_env, False),
         ("non-dns-san-no-cn-fallback-rejected", leaf_uri_san_only_pem, leaf_key_path, "example.com", ca_env, False),
         ("unknown-critical-ext-rejected", leaf_unknown_crit_pem, leaf_key_path, "localhost", ca_env, False),
+        ("ca-ku-no-keycertsign-rejected", leaf_inter_no_certsign_pem, leaf_key_path, "localhost", ca_env, False),
+        ("ca-ku-keycertsign-accepted", leaf_inter_certsign_pem, leaf_key_path, "localhost", ca_env, True),
+        ("leaf-eku-clientauth-only-rejected", leaf_eku_client_only_pem, leaf_key_path, "localhost", ca_env, False),
+        ("leaf-eku-serverauth-accepted", leaf_eku_server_pem, leaf_key_path, "localhost", ca_env, True),
+        ("ca-malformed-bc-pathlen-rejected", leaf_bad_bc_inter_pem, leaf_key_path, "localhost", ca_env, False),
     ]
     for label, cpem, kpath, host, env, expect_ok in auth_cases:
         cpath = wp(f"auth_{label}.pem", cpem) if cpem else ""
@@ -2107,8 +2183,103 @@ function main(): i64 {
         exp_ooo = ["m0", "m1", "m65"] + [f"m{i}" for i in range(64, 1, -1)] + [""]
         assert got_ooo == exp_ooo, (ver, "ooo", got_ooo)
         got_forged = run_relay_case(ver, "forged")
-        assert got_forged == ["OK:6", "ERR", "ERR", "OK:6", ""], (ver, "forged", got_forged)
+        assert got_forged == ["OK:6", "OK:6", ""], (ver, "forged", got_forged)
     print("[PASS] Phase 4: DTLS 1.0/1.2/1.3 anti-replay & 64-record out-of-order window")
+
+
+
+def test_tls_handle_kinds(td: str):
+    # GHSA-pc35-v4hg-2rpw: listener handles must be rejected by connection operations
+    # (never reading plaintext UDP packets or sending to a listening socket), and
+    # accept/dtlsAccept must reject connection handles and mismatched listener kinds.
+    tcp_port = 19512
+    dtls_port = 19522
+    tcpkind_src = f"""
+import * as tls from "tls";
+function main() {{
+    const l = tls.listen("127.0.0.1", {tcp_port}, "", "");
+    println(l);
+    println(tls.send(200, "abc"));
+    println(tls.recv(l, 10).len());
+    println(tls.send(l, "abc"));
+    println("end");
+    tls.close(l);
+}}
+"""
+    for flags in ([], ["--release", "--single-core"]):
+        out = build_and_run(td, "tls_tcpkind", tcpkind_src, flags=flags)
+        assert out == "1\n-1\n0\n-1\nend\n", (flags, out)
+
+    for i, flags in enumerate(([], ["--release", "--single-core"])):
+        dp = dtls_port + i
+        tp = tcp_port + i
+        kinds_lm = os.path.join(td, f"tls_kinds_{i}.lm")
+        kinds_bin = os.path.join(td, f"tls_kinds_{i}")
+        open(kinds_lm, "w").write(f"""
+import * as tls from "tls";
+import * as fs from "fs";
+function main(): i64 {{
+    const l = tls.listen("127.0.0.1", {tp}, "", "");
+    const dl = tls.dtlsListen("127.0.0.1", {dp}, "", "", 0xFEFD, 0xFEFD);
+    if (l < 0 || dl < 0) {{ println("LISTEN_ERR"); return 1; }}
+    println("ready");
+    const _ = fs.readLine();
+
+    let buf: u8[16] = [65; 16];
+    let out: u8[16] = [0; 16];
+    if (tls.recv(dl, 100).len() != 0) {{ println("DTLS_RECV_LEAK"); return 2; }}
+    if (tls.recv(dl, 100).len() != tls.recv(200, 100).len()) {{ println("DTLS_RECV_DIFF"); return 3; }}
+    if (tls.recvBytes(dl, out) != tls.recvBytes(200, out)) {{ println("DTLS_RECVB_DIFF"); return 4; }}
+    if (tls.send(dl, "abc") != tls.send(200, "abc")) {{ println("DTLS_SEND_DIFF"); return 5; }}
+    if (tls.sendBytes(dl, buf, 4) != tls.sendBytes(200, buf, 4)) {{ println("DTLS_SENDB_DIFF"); return 6; }}
+    if (tls.protocolVersion(dl) != -1 || tls.protocolVersion(dl) != tls.protocolVersion(200)) {{ println("DTLS_VER_DIFF"); return 7; }}
+
+    if (tls.recv(l, 100).len() != tls.recv(200, 100).len()) {{ println("TCP_RECV_DIFF"); return 8; }}
+    if (tls.recvBytes(l, out) != tls.recvBytes(200, out)) {{ println("TCP_RECVB_DIFF"); return 9; }}
+    if (tls.send(l, "abc") != tls.send(200, "abc")) {{ println("TCP_SEND_DIFF"); return 10; }}
+    if (tls.sendBytes(l, buf, 4) != tls.sendBytes(200, buf, 4)) {{ println("TCP_SENDB_DIFF"); return 11; }}
+    if (tls.protocolVersion(l) != -1 || tls.protocolVersion(l) != tls.protocolVersion(200)) {{ println("TCP_VER_DIFF"); return 12; }}
+
+    if (tls.dtlsAccept(l) != -1 || tls.accept(dl) != -1) {{ println("CROSS_ACCEPT"); return 13; }}
+    if (tls.close(l) != 0 || tls.close(dl) != 0) {{ println("CLOSE_ERR"); return 14; }}
+    if (tls.close(l) != -1 || tls.close(dl) != -1 || tls.close(200) != -1) {{ println("RECLOSE_ERR"); return 15; }}
+
+    // Boundary handles (signed/unsigned extremes and table edges) + stale closed handles
+    const imin: i64 = -9223372036854775807 - 1;
+    const imax: i64 = 9223372036854775807;
+    let bad: i64[9] = [imin, -1, 0, l, dl, 255, 256, 1000000, imax];
+    for (let k = 0; k < 9; k += 1) {{
+        const h = bad[k];
+        if (tls.send(h, "x") != -1 || tls.sendBytes(h, buf, 4) != -1) {{ println("BAD_SEND"); return 16; }}
+        if (tls.recv(h, 16).len() != 0 || tls.recvBytes(h, out) != -1) {{ println("BAD_RECV"); return 17; }}
+        if (tls.protocolVersion(h) != -1 || tls.accept(h) != -1 || tls.dtlsAccept(h) != -1) {{ println("BAD_OP"); return 18; }}
+        if (tls.close(h) != -1) {{ println("BAD_CLOSE"); return 19; }}
+    }}
+
+    // Reusing closed TCP listener slot 1 as DTLS listener must enforce new kind
+    const dl2 = tls.dtlsListen("127.0.0.1", {dp + 20}, "", "", 0xFEFD, 0xFEFD);
+    if (dl2 != 1 || tls.accept(dl2) != -1 || tls.send(dl2, "x") != -1 || tls.recv(dl2, 16).len() != 0) {{
+        println("REUSE_ERR");
+        return 20;
+    }}
+    if (tls.close(dl2) != 0 || tls.close(dl2) != -1) {{ println("REUSE_CLOSE"); return 21; }}
+    println("OK");
+    return 0;
+}}
+""")
+        subprocess.check_call([LUMA, "build", *flags, kinds_lm, "-o", kinds_bin], stdout=subprocess.DEVNULL)
+        p = subprocess.Popen(
+            [kinds_bin],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        ready = p.stdout.readline()
+        assert ready.strip() == "ready", (flags, ready)
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.sendto(bytes([23, 254, 253, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5]) + b"clear", ("127.0.0.1", dp))
+        s.close()
+        out, err = p.communicate(input="\n", timeout=10)
+        assert p.returncode == 0 and out.strip() == "OK", (flags, p.returncode, out, err)
+    print("[PASS] Phase 4: TLS/DTLS handle kind validation (listener vs connection isolation)")
 
 
 
@@ -2122,6 +2293,7 @@ def main():
         test_gzip_and_ipv6(td)
         test_phase4_tls_9versions(td)
         test_phase4_tls_peer_auth(td)
+        test_tls_handle_kinds(td)
         test_phase4_dtls_replay_window(td)
         test_phase4_tls_key_scrubbing(td)
 

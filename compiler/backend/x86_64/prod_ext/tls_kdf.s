@@ -44,6 +44,7 @@
 .equ XTLS_ED_PUB,          1072     # 32B: Ed25519 public key
 .equ XTLS_CERT_LEN,        1104     # 8B: inline leaf cert DER len (<=1024)
 .equ XTLS_CERT_DER,        1112     # 1024B: inline leaf cert DER (1112..2135)
+.equ XTLS_PRIV_KEY_PTR,    2136     # 8B: borrowed listener priv_key ptr (cleared after HS)
 .equ XTLS_TR_LEN,          2144     # 8B: transcript length
 .equ XTLS_TR_PTR,          2152     # 8B: transcript buffer ptr
 .equ XTLS_TR_CAP,          2160     # 8B: transcript buffer cap
@@ -85,6 +86,7 @@
 .equ XTLS_DTLS_REPLAY_EPOCH, 73048  # 8B: DTLS anti-replay window epoch (H10)
 .equ XTLS_DTLS_REPLAY_MAX,   73056  # 8B: DTLS anti-replay max_seq + 1 (0=empty)
 .equ XTLS_DTLS_REPLAY_MASK,  73064  # 8B: DTLS 64-bit sliding anti-replay bitmap
+.equ XTLS_DTLS_ST,           73072  # 8B: pointer to 2048B DTLS flight/reassembly state (PR #922)
 
 # AES cached context internal offsets (#538)
 .equ XTLS_AES_CTX_KEY,     304      # 32B: cached key bytes
@@ -989,28 +991,26 @@ xpe_ecdsa_p256_verify_der:
 .Lxev_ret:
     add rsp, 648; pop r14; pop r12; pop rbx; pop rbp; ret
 
-# xpe_pem_decode_next(rdi=pem_cstr, rsi=out, rdx=max_len) -> rax=decoded_len, rdx=next_pem_ptr (#89)
-# xpe_pem_decode(rdi=pem_cstr, rsi=out, rdx=max_len) -> rax=decoded_len
-xpe_pem_decode:
+# xpe_pem_decode_next(rdi=pem_cstr, rsi=out, rdx=max_len) -> rax=decoded_len, rdx=next_pem_ptr (#89 / C7 CA bundle)
 xpe_pem_decode_next:
-    test rdi, rdi; jz .Lxpm_z
+    test rdi, rdi; jz .Lxpmn_z
 0:  movzx eax, byte ptr [rdi]
-    test al, al; jz .Lxpm_z
+    test al, al; jz .Lxpmn_z
     cmp al, ' '; je 01f
     cmp al, 10; je 01f
     cmp al, 13; je 01f
     cmp al, 9; jne 02f
 01: inc rdi; jmp 0b
-02: cmp al, '-'; jne .Lxpm_b64
+02: cmp al, '-'; jne .Lxpmn_b64
 1:  movzx eax, byte ptr [rdi]; inc rdi
-    test al, al; jz .Lxpm_z
+    test al, al; jz .Lxpmn_z
     cmp al, 10; jne 1b
-.Lxpm_b64:
+.Lxpmn_b64:
     xor r8d, r8d; xor r9d, r9d; xor ecx, ecx        # out_len=r8, bitbuf=r9, nbits=ecx
 2:  movzx eax, byte ptr [rdi]; inc rdi
-    test al, al; jz .Lxpm_eof
-    cmp al, '-'; je .Lxpm_endline
-    cmp al, '='; je .Lxpm_skip_end
+    test al, al; jz .Lxpmn_eof
+    cmp al, '-'; je .Lxpmn_endline
+    cmp al, '='; je .Lxpmn_skip_end
     cmp al, 'A'; jb 3f; cmp al, 'Z'; ja 3f; sub eax, 'A'; jmp 7f
 3:  cmp al, 'a'; jb 4f; cmp al, 'z'; ja 4f; sub eax, 71; jmp 7f
 4:  cmp al, '0'; jb 5f; cmp al, '9'; ja 5f; add eax, 4; jmp 7f
@@ -1020,137 +1020,444 @@ xpe_pem_decode_next:
     cmp ecx, 8; jb 2b
     sub ecx, 8
     mov eax, r9d; shr eax, cl
-    cmp r8, rdx; jae .Lxpm_skip_end
+    cmp r8, rdx; jae .Lxpmn_skip_end
     mov byte ptr [rsi+r8], al; inc r8; jmp 2b
-.Lxpm_skip_end:
+.Lxpmn_skip_end:
 8:  movzx eax, byte ptr [rdi]
-    test al, al; jz .Lxpm_done
+    test al, al; jz .Lxpmn_done
     inc rdi
     cmp al, '-'; jne 8b
-.Lxpm_endline:
+.Lxpmn_endline:
 81: movzx eax, byte ptr [rdi]
-    test al, al; jz .Lxpm_done
+    test al, al; jz .Lxpmn_done
     inc rdi
     cmp al, 10; jne 81b
-    jmp .Lxpm_done
-.Lxpm_eof:
+    jmp .Lxpmn_done
+.Lxpmn_eof:
     dec rdi
-.Lxpm_done:
+.Lxpmn_done:
     mov rax, r8; mov rdx, rdi; ret
-.Lxpm_z:
+.Lxpmn_z:
     xor eax, eax; xor edx, edx; ret
 
-# .Lxmemfind(rdi=hay, rsi=hlen, rdx=ndl, rcx=nlen) -> rax=offset or -1
-.Lxmemfind:
-    cmp rsi, rcx; jb 8f
-    sub rsi, rcx                    # max_off
-    xor r8d, r8d                    # i
-1:  cmp r8, rsi; ja 8f
-    xor r9d, r9d                    # j
-2:  cmp r9, rcx; jae 7f
-    lea r10, [r8 + r9]
-    mov al, byte ptr [rdi + r10]
-    cmp al, byte ptr [rdx + r9]; jne 3f
-    inc r9; jmp 2b
-3:  inc r8; jmp 1b
-7:  mov rax, r8; ret
-8:  mov rax, -1; ret
+# xpe_memeq(rdi=a, rsi=b, rdx=len) -> rax=0 if equal, nonzero otherwise
+xpe_memeq:
+    xor eax, eax
+1:  test rdx, rdx; jz 2f
+    movzx ecx, byte ptr [rdi]; inc rdi
+    movzx r8d, byte ptr [rsi]; inc rsi
+    xor ecx, r8d; or eax, ecx
+    dec rdx; jmp 1b
+2:  ret
 
-# xpe_tls_setup_cert(rdi=conn, rsi=certPem, rdx=keyPem) -> rax=0 ok, -1 unsupported key
-# Supports Ed25519 (key_type=0) & ECDSA P-256 (key_type=1) + multi-cert PEM chains (#89)
-# Auto-generates unique RFC 5280 Ed25519 self-signed dev cert with random serial, SHA-1 SKI, CA=FALSE, SAN (#686)
+# xpe_der_tlv(rdi=ptr, rsi=end) -> rax=tag (0..255, or -1 on error), rdx=val_ptr, rcx=val_len, r8=next_ptr
+xpe_der_tlv:
+    cmp rdi, rsi; jae .Lxdtlv_err
+    movzx eax, byte ptr [rdi]; inc rdi              # tag
+    cmp rdi, rsi; jae .Lxdtlv_err
+    movzx ecx, byte ptr [rdi]; inc rdi              # len byte
+    cmp ecx, 0x80; jb .Lxdtlv_ok
+    cmp ecx, 0x81; jne 1f
+    cmp rdi, rsi; jae .Lxdtlv_err
+    movzx ecx, byte ptr [rdi]; inc rdi
+    cmp ecx, 0x80; jb .Lxdtlv_err
+    jmp .Lxdtlv_ok
+1:  cmp ecx, 0x82; jne .Lxdtlv_err
+    mov r9, rsi; sub r9, rdi
+    cmp r9, 2; jb .Lxdtlv_err
+    movzx ecx, byte ptr [rdi]
+    movzx r9d, byte ptr [rdi+1]
+    add rdi, 2
+    shl ecx, 8; or ecx, r9d
+    cmp ecx, 0x100; jb .Lxdtlv_err
+.Lxdtlv_ok:
+    mov r9, rsi; sub r9, rdi                        # remaining = end - ptr
+    cmp rcx, r9; ja .Lxdtlv_err
+    mov rdx, rdi                                    # val_ptr
+    lea r8, [rdi+rcx]                               # next_ptr
+    ret
+.Lxdtlv_err:
+    mov rax, -1; ret
+
+# .Lxpm_has_hdr(rdi=pem_cstr, rsi=begin_hdr) -> rax=1 if begin_hdr appears on a line, else 0
+.Lxpm_has_hdr:
+    push rbx
+    test rdi, rdi; jz 8f
+1:  movzx eax, byte ptr [rdi]; test al, al; jz 8f
+    mov r9, rdi; mov r10, rsi
+2:  movzx eax, byte ptr [r10]; inc r10
+    test al, al; jz 3f
+    movzx ebx, byte ptr [r9]; inc r9
+    cmp al, bl; je 2b
+    jmp 4f
+3:  movzx eax, byte ptr [r9]; inc r9
+    cmp al, ' '; je 3b
+    cmp al, 9;   je 3b
+    cmp al, 13;  je 3b
+    cmp al, 10;  jne 4f
+    mov eax, 1; pop rbx; ret
+4:  movzx eax, byte ptr [rdi]; inc rdi
+    test al, al; jz 8f
+    cmp al, 10; jne 4b
+    jmp 1b
+8:  xor eax, eax; pop rbx; ret
+
+# xpe_pem_decode(rdi=pem_cstr, rsi=out, rdx=max_len, rcx=begin_hdr, r8=end_hdr)
+#   -> rax=decoded_len (>0), rdx=next_pem_ptr | rax=0 (header not found) | rax=-1 (malformed)
+xpe_pem_decode:
+    push rbx
+    test rdi, rdi; jz .Lxpm_err
+.Lxpm_find:
+    movzx eax, byte ptr [rdi]; test al, al; jz .Lxpm_notfound
+    mov r9, rdi
+    mov r10, rcx
+1:  movzx eax, byte ptr [r10]; inc r10
+    test al, al; jz 2f
+    movzx ebx, byte ptr [r9]; inc r9
+    cmp al, bl; je 1b
+    jmp .Lxpm_next_line
+2:  movzx eax, byte ptr [r9]; inc r9
+    cmp al, ' '; je 2b
+    cmp al, 9;   je 2b
+    cmp al, 13;  je 2b
+    cmp al, 10;  jne .Lxpm_next_line
+    mov rdi, r9
+    jmp .Lxpm_b64
+.Lxpm_next_line:
+    movzx eax, byte ptr [rdi]; inc rdi
+    test al, al; jz .Lxpm_notfound
+    cmp al, 10; jne .Lxpm_next_line
+    jmp .Lxpm_find
+
+.Lxpm_b64:
+    xor r9d, r9d                                    # out_len
+    xor r10d, r10d                                  # bitbuf
+    xor ecx, ecx                                    # nbits
+    xor r11d, r11d                                  # qcnt (total base64 + '=' chars)
+    mov ebx, 0x0100                                 # bl=pad (0), bh=at_bol (1)
+.Lxpm_loop:
+    movzx eax, byte ptr [rdi]
+    test al, al; jz .Lxpm_err                       # EOF without END line
+    cmp al, 10; jne 1f
+    inc rdi; mov bh, 1; jmp .Lxpm_loop
+1:  cmp al, ' '; je 2f
+    cmp al, 9;   je 2f
+    cmp al, 13;  jne 3f
+2:  inc rdi; mov bh, 0; jmp .Lxpm_loop
+3:  cmp al, '-'; jne 4f
+    test bh, bh; jz .Lxpm_err                       # '-' not at start of line
+.Lxpm_end_cmp:
+    movzx eax, byte ptr [r8]; inc r8
+    test al, al; jz .Lxpm_end_ws
+    movzx ebx, byte ptr [rdi]; inc rdi
+    cmp al, bl; jne .Lxpm_err
+    jmp .Lxpm_end_cmp
+.Lxpm_end_ws:
+    movzx eax, byte ptr [rdi]
+    test al, al; jz .Lxpm_finish
+    inc rdi
+    cmp al, ' '; je .Lxpm_end_ws
+    cmp al, 9;   je .Lxpm_end_ws
+    cmp al, 13;  je .Lxpm_end_ws
+    cmp al, 10;  je .Lxpm_finish
+    jmp .Lxpm_err
+4:  inc rdi; mov bh, 0
+    cmp al, '='; jne 5f
+    inc bl; cmp bl, 2; ja .Lxpm_err
+    inc r11d; jmp .Lxpm_loop
+5:  test bl, bl; jnz .Lxpm_err                      # base64 char after '='
+    cmp al, 'A'; jb 6f; cmp al, 'Z'; ja 6f; sub eax, 'A'; jmp 9f
+6:  cmp al, 'a'; jb 7f; cmp al, 'z'; ja 7f; sub eax, 71; jmp 9f
+7:  cmp al, '0'; jb 8f; cmp al, '9'; ja 8f; add eax, 4; jmp 9f
+8:  cmp al, '+'; jne .Lxpm_slash; mov eax, 62; jmp 9f
+.Lxpm_slash:
+    cmp al, '/'; jne .Lxpm_err; mov eax, 63
+9:  inc r11d
+    shl r10d, 6; or r10d, eax; add ecx, 6
+    cmp ecx, 8; jb .Lxpm_loop
+    sub ecx, 8
+    mov eax, r10d; shr eax, cl
+    cmp r9, rdx; jae .Lxpm_err                      # overflow (> max_len)
+    mov byte ptr [rsi+r9], al; inc r9; jmp .Lxpm_loop
+
+.Lxpm_finish:
+    test r9, r9; jz .Lxpm_err                       # empty body
+    test r11d, 3; jnz .Lxpm_err                     # not multiple of 4 base64 chars
+    mov eax, 1; shl eax, cl; dec eax
+    test r10d, eax; jnz .Lxpm_err                   # non-zero padding bits
+    mov rax, r9
+    mov rdx, rdi
+    pop rbx; ret
+.Lxpm_notfound:
+    xor eax, eax; xor edx, edx
+    pop rbx; ret
+.Lxpm_err:
+    mov rax, -1; xor edx, edx
+    pop rbx; ret
+
+# xpe_tls_setup_cert(rdi=conn, rsi=certPem, rdx=keyPem) -> rax=0 (ok) or -1 (err)
+# Strict RFC 7468 PEM + PKCS#8 Ed25519 key + X.509 DER validation (GHSA-7p6j-3xgj-8h33),
+# optional multi-cert Ed25519 chain support (C7 / #89), and unique self-signed dev cert (#686).
 xpe_tls_setup_cert:
     push rbp; mov rbp, rsp
     push rbx; push r12
-    sub rsp, 288
-    # [rsp+0..223]: key_der(224B), [rsp+224]: certPem, [rsp+232]: keyPem,
-    # [rsp+240]: kder_len, [rsp+248]: chain_buf, [rsp+256]: chain_off, [rsp+264]: chain_cnt
-    mov rbx, rdi
-    mov qword ptr [rsp+224], rsi
-    mov qword ptr [rsp+232], rdx
+    sub rsp, 208
+    # [rsp+0..127]: key_der(128B), [rsp+128]: keyPem/tbs_val/spki_next, [rsp+136]: seq_end/tbs_end,
+    # [rsp+144]: ver/cert_der_len, [rsp+152]: cur/cert_end/next_ptr, [rsp+160]: loop_cnt/spki_val/last_tag,
+    # [rsp+168]: next_pem_ptr, [rsp+176]: chain_buf, [rsp+184]: chain_off, [rsp+192]: chain_cnt, [rsp+200]: tmp_len
+    mov rbx, rdi                                    # rbx=conn
+    mov r12, rsi                                    # r12=certPem
+    mov qword ptr [rsp+128], rdx                    # [rsp+128]=keyPem
 
-    mov qword ptr [rbx+XTLS_KEY_TYPE], 0    # key_type = 0 (Ed25519)
-    mov qword ptr [rbx+XTLS_CHAIN_PTR], 0   # chain_ptr = 0
-    mov qword ptr [rbx+XTLS_CHAIN_CNT], 0   # chain_cnt = 0
+    mov qword ptr [rbx+XTLS_KEY_TYPE], 0            # key_type = 0 (Ed25519)
+    mov qword ptr [rbx+XTLS_CHAIN_PTR], 0           # chain_ptr = 0
+    mov qword ptr [rbx+XTLS_CHAIN_CNT], 0           # chain_cnt = 0
 
-    # 1. Setup private key (Ed25519 or ECDSA P-256 from PEM, else random Ed25519 seed)
-    test rdx, rdx; jz .Lxsc_rand_ed
-    cmp byte ptr [rdx], 0; je .Lxsc_rand_ed
-    mov rdi, rdx; mov rsi, rsp; mov edx, 224; call xpe_pem_decode
-    mov qword ptr [rsp+240], rax
-    cmp rax, 32; jb .Lxsc_err
-    # Check Ed25519 OID: 06 03 2b 65 70
-    mov rdi, rsp; mov rsi, rax; lea rdx, [rip + .Lxoid_ed25519]; mov ecx, 5; call .Lxmemfind
-    test rax, rax; js .Lxsc_chk_p256
-    mov rax, qword ptr [rsp+240]; sub rax, 32
-    lea rdi, [rbx+XTLS_KEY_PRIV]; lea rsi, [rsp+rax]; mov edx, 32; call xpe_memcpy
+    # 0. Use built-in self-signed cert only when both strings are empty
+    xor eax, eax
+    test r12, r12; jz 1f
+    movzx eax, byte ptr [r12]
+1:  xor ecx, ecx
+    test rdx, rdx; jz 2f
+    movzx ecx, byte ptr [rdx]
+2:  mov edx, eax; or edx, ecx
+    jz .Lxsc_auto
+    test eax, eax; jz .Lxsc_fail
+    test ecx, ecx; jz .Lxsc_fail
+
+    # 1. Decode PKCS#8 Ed25519 private key PEM into [rsp+0..127]
+    mov rdi, qword ptr [rsp+128]
+    mov rsi, rsp
+    mov edx, 128
+    lea rcx, [rip + .Lpem_hdr_key]
+    lea r8,  [rip + .Lpem_end_key]
+    call xpe_pem_decode
+    test rax, rax; jle .Lxsc_fail
+
+    # 2. Validate PKCS#8 DER: SEQUENCE { version(0|1), alg(Ed25519), OCTET STRING(04 20 <seed32>), [0]?, [1]? }
+    mov rdi, rsp
+    lea rsi, [rsp+rax]
+    mov qword ptr [rsp+136], rsi
+    call xpe_der_tlv
+    cmp rax, 0x30; jne .Lxsc_fail
+    cmp r8, qword ptr [rsp+136]; jne .Lxsc_fail
+    mov qword ptr [rsp+152], rdx                    # cur
+    lea rsi, [rdx+rcx]
+    mov qword ptr [rsp+136], rsi                    # seq_end
+
+    # 2a. version: INTEGER 0 or 1
+    mov rdi, qword ptr [rsp+152]
+    call xpe_der_tlv
+    cmp rax, 0x02; jne .Lxsc_fail
+    cmp rcx, 1; jne .Lxsc_fail
+    movzx eax, byte ptr [rdx]
+    cmp eax, 1; ja .Lxsc_fail
+    mov qword ptr [rsp+144], rax                    # ver (0 or 1)
+    mov qword ptr [rsp+152], r8
+
+    # 2b. privateKeyAlgorithm: SEQUENCE { OID 1.3.101.112 } (exact 5 bytes: 06 03 2b 65 70)
+    mov rdi, qword ptr [rsp+152]
+    mov rsi, qword ptr [rsp+136]
+    call xpe_der_tlv
+    cmp rax, 0x30; jne .Lxsc_fail
+    cmp rcx, 5; jne .Lxsc_fail
+    mov qword ptr [rsp+152], r8
+    mov rdi, rdx
+    lea rsi, [rip + .Led25519_spki_hdr]; add rsi, 2
+    mov edx, 5
+    call xpe_memeq
+    test rax, rax; jnz .Lxsc_fail
+
+    # 2c. privateKey: OCTET STRING(34) { 04 20 <32-byte seed> }
+    mov rdi, qword ptr [rsp+152]
+    mov rsi, qword ptr [rsp+136]
+    call xpe_der_tlv
+    cmp rax, 0x04; jne .Lxsc_fail
+    cmp rcx, 34; jne .Lxsc_fail
+    cmp byte ptr [rdx+0], 0x04; jne .Lxsc_fail
+    cmp byte ptr [rdx+1], 0x20; jne .Lxsc_fail
+    mov qword ptr [rsp+152], r8
+    lea rdi, [rbx+XTLS_KEY_PRIV]; lea rsi, [rdx+2]; mov edx, 32; call xpe_memcpy
     lea rdi, [rbx+XTLS_KEY_PRIV]; lea rsi, [rbx+XTLS_ED_PUB]; call xpe_ed25519_pub_raw
-    jmp .Lxsc_certs
 
-.Lxsc_chk_p256:
-    # Check P-256 OID (06 08 2a 86 48 ce 3d 03 01 07) + SEC1 prefix (02 01 01 04 20)
-    mov rdi, rsp; mov rsi, qword ptr [rsp+240]; lea rdx, [rip + .Lxoid_p256]; mov ecx, 10; call .Lxmemfind
-    test rax, rax; js .Lxsc_err
-    mov rdi, rsp; mov rsi, qword ptr [rsp+240]; lea rdx, [rip + .Lxsec1_ec_hdr]; mov ecx, 5; call .Lxmemfind
-    test rax, rax; js .Lxsc_err
-    add rax, 5
-    lea rcx, [rax + 32]
-    cmp rcx, qword ptr [rsp+240]; ja .Lxsc_err
-    lea rdi, [rbx+XTLS_KEY_PRIV]; lea rsi, [rsp+rax]; mov edx, 32; call xpe_memcpy
-    mov qword ptr [rbx+XTLS_KEY_TYPE], 1    # key_type = 1 (ECDSA P-256)
-    jmp .Lxsc_certs
+    # 2d. Optional attributes [0] (0xA0) and v2 publicKey [1] (0x81)
+    mov rdi, qword ptr [rsp+152]
+    mov rsi, qword ptr [rsp+136]
+    cmp rdi, rsi; je .Lxsc_key_ok
+    call xpe_der_tlv
+    cmp rax, 0xA0; jne .Lxsc_chk_pub
+    mov rdi, r8
+    cmp rdi, rsi; je .Lxsc_key_ok
+    call xpe_der_tlv
+.Lxsc_chk_pub:
+    cmp qword ptr [rsp+144], 1; jne .Lxsc_fail
+    cmp rax, 0x81; jne .Lxsc_fail
+    cmp rcx, 33; jne .Lxsc_fail
+    cmp byte ptr [rdx], 0; jne .Lxsc_fail
+    cmp r8, qword ptr [rsp+136]; jne .Lxsc_fail
+    lea rdi, [rdx+1]; lea rsi, [rbx+XTLS_ED_PUB]; mov edx, 32; call xpe_memeq
+    test rax, rax; jnz .Lxsc_fail
 
-.Lxsc_rand_ed:
-    lea rdi, [rbx+XTLS_KEY_PRIV]; mov esi, 32; call xpe_getrandom
-    test rax, rax; jnz .Lxsc_err
-    lea rdi, [rbx+XTLS_KEY_PRIV]; lea rsi, [rbx+XTLS_ED_PUB]; call xpe_ed25519_pub_raw
-
-.Lxsc_certs:
-    # 2. Decode certificate chain (1 or more PEM certificates, #89)
-    mov r12, qword ptr [rsp+224]
-    test r12, r12; jz .Lxsc_autogen
-    cmp byte ptr [r12], 0; je .Lxsc_autogen
-    mov edi, 32768; call r13
-    test rax, rax; jz .Lxsc_err
-    mov qword ptr [rsp+248], rax    # chain_buf
-    mov qword ptr [rsp+256], 0      # chain_off
-    mov qword ptr [rsp+264], 0      # chain_cnt
-.Lxsc_cert_lp:
-    mov rax, qword ptr [rsp+256]
-    cmp rax, 32764; jae .Lxsc_cert_done
+.Lxsc_key_ok:
+    # 3. Decode leaf X.509 DER cert PEM into conn+XTLS_CERT_DER (max 1024 bytes)
     mov rdi, r12
-    mov rsi, qword ptr [rsp+248]; add rsi, rax; add rsi, 4
-    mov edx, 32764; sub rdx, rax
-    call xpe_pem_decode_next
-    test rax, rax; jz .Lxsc_cert_done
-    mov r12, rdx                    # advance pem_ptr
-    mov rcx, qword ptr [rsp+248]
-    mov r8,  qword ptr [rsp+256]
-    mov dword ptr [rcx + r8], eax   # store u32 cert_len
-    cmp qword ptr [rsp+264], 0; jne 25f
-    cmp rax, 1024; ja 25f
+    lea rsi, [rbx+XTLS_CERT_DER]
+    mov edx, 1024
+    lea rcx, [rip + .Lpem_hdr_cert]
+    lea r8,  [rip + .Lpem_end_cert]
+    call xpe_pem_decode
+    test rax, rax; jle .Lxsc_fail
+    mov qword ptr [rsp+144], rax                    # leaf cert_der_len
+    mov qword ptr [rsp+168], rdx                    # next_pem_ptr
+
+    # 4. Parse leaf X.509 DER and verify Ed25519 SubjectPublicKeyInfo matches conn+XTLS_ED_PUB
+    lea rdi, [rbx+XTLS_CERT_DER]
+    lea rsi, [rdi+rax]                              # cert_end
+    mov qword ptr [rsp+152], rsi
+    call xpe_der_tlv                                # outer Certificate SEQUENCE
+    cmp rax, 0x30; jne .Lxsc_fail
+    cmp r8, qword ptr [rsp+152]; jne .Lxsc_fail
+    lea rsi, [rdx+rcx]                              # c_end
+    mov qword ptr [rsp+152], rsi
+    mov rdi, rdx
+    call xpe_der_tlv                                # tbsCertificate SEQUENCE
+    cmp rax, 0x30; jne .Lxsc_fail
+    mov qword ptr [rsp+128], rdx                    # tbs_val
+    lea rax, [rdx+rcx]
+    mov qword ptr [rsp+136], rax                    # tbs_end
+    mov rdi, r8
+    mov rsi, qword ptr [rsp+152]
+    call xpe_der_tlv                                # signatureAlgorithm SEQUENCE
+    cmp rax, 0x30; jne .Lxsc_fail
+    mov rdi, r8
+    call xpe_der_tlv                                # signatureValue BIT STRING
+    cmp rax, 0x03; jne .Lxsc_fail
+    cmp r8, rsi; jne .Lxsc_fail
+    test rcx, rcx; jz .Lxsc_fail                    # BIT STRING must have >= 1 byte
+    movzx eax, byte ptr [rdx]
+    cmp eax, 7; ja .Lxsc_fail                       # unused-bits must be 0..7
+    cmp rcx, 1; jne 5f
+    test eax, eax; jnz .Lxsc_fail                   # 1-byte BIT STRING must have 0 unused bits
+
+    # Walk TBSCertificate: optional [0] version, serialNumber (0x02), 4x SEQUENCE, SPKI (0x30), optional [1]/[2]/[3]
+5:  mov rdi, qword ptr [rsp+128]
+    mov rsi, qword ptr [rsp+136]
+    call xpe_der_tlv
+    cmp rax, 0xA0; jne 3f
+    mov qword ptr [rsp+152], r8                     # save next_ptr after [0]
+    mov rdi, rdx
+    lea rsi, [rdx+rcx]                              # end of [0]
+    call xpe_der_tlv                                # EXPLICIT INTEGER version (0..2)
+    cmp rax, 0x02; jne .Lxsc_fail
+    cmp rcx, 1; jne .Lxsc_fail
+    cmp r8, rsi; jne .Lxsc_fail
+    cmp byte ptr [rdx], 2; ja .Lxsc_fail
+    mov rdi, qword ptr [rsp+152]
+    mov rsi, qword ptr [rsp+136]
+    call xpe_der_tlv
+3:  cmp rax, 0x02; jne .Lxsc_fail
+    test rcx, rcx; jz .Lxsc_fail                    # serialNumber INTEGER cannot be empty
+    mov rdi, r8
+    mov dword ptr [rsp+160], 4
+4:  call xpe_der_tlv
+    cmp rax, 0x30; jne .Lxsc_fail
+    mov rdi, r8
+    dec dword ptr [rsp+160]
+    jnz 4b
+    call xpe_der_tlv                                # subjectPublicKeyInfo SEQUENCE
+    cmp rax, 0x30; jne .Lxsc_fail
+    cmp rcx, 42; jne .Lxsc_fail
+    mov qword ptr [rsp+160], rdx                    # spki_val
+    mov qword ptr [rsp+128], r8                     # spki_next
+    mov rdi, rdx
+    lea rsi, [rip + .Led25519_spki_hdr]
+    mov edx, 10
+    call xpe_memeq
+    test rax, rax; jnz .Lxsc_fail
+    mov rdi, qword ptr [rsp+160]; add rdi, 10
+    lea rsi, [rbx+XTLS_ED_PUB]
+    mov edx, 32
+    call xpe_memeq
+    test rax, rax; jnz .Lxsc_fail
+
+    # Validate optional trailing TBSCertificate fields ([1]=0x81, [2]=0x82, [3]=0xA3) in order up to tbs_end
+    mov rdi, qword ptr [rsp+128]
+    mov rsi, qword ptr [rsp+136]
+    mov qword ptr [rsp+160], 0                      # last_tag
+6:  cmp rdi, rsi; je 7f
+    call xpe_der_tlv
+    cmp rax, qword ptr [rsp+160]; jle .Lxsc_fail    # also rejects rax == -1
+    cmp rax, 0x81; je 8f
+    cmp rax, 0x82; je 8f
+    cmp rax, 0xA3; jne .Lxsc_fail
+8:  mov qword ptr [rsp+160], rax
+    mov rdi, r8
+    jmp 6b
+7:  mov rax, qword ptr [rsp+144]
     mov qword ptr [rbx+XTLS_CERT_LEN], rax
-    mov qword ptr [rsp+272], rax
-    lea rdi, [rbx+XTLS_CERT_DER]; lea rsi, [rcx + r8 + 4]; mov rdx, rax; call xpe_memcpy
-    mov rax, qword ptr [rsp+272]
-25: add rax, 4
-    add qword ptr [rsp+256], rax
-    inc qword ptr [rsp+264]
-    cmp qword ptr [rsp+264], 16; jb .Lxsc_cert_lp
-.Lxsc_cert_done:
-    cmp qword ptr [rsp+264], 0; je .Lxsc_autogen
-    mov rax, qword ptr [rsp+248]; mov qword ptr [rbx+XTLS_CHAIN_PTR], rax
-    mov rax, qword ptr [rsp+264]; mov qword ptr [rbx+XTLS_CHAIN_CNT], rax
+
+    # 5. Optional intermediate CA certs in multi-cert PEM chain (C7 / #89)
+    mov r12, qword ptr [rsp+168]                    # next_pem_ptr
+    test r12, r12; jz .Lxsc_ok
+    cmp byte ptr [r12], 0; je .Lxsc_ok
+    mov rdi, r12; lea rsi, [rip + .Lpem_hdr_cert]; call .Lxpm_has_hdr
+    test eax, eax; jz .Lxsc_ok                      # single cert (or combined cert+key PEM)
+    mov edi, 32768; call r13
+    test rax, rax; jz .Lxsc_fail
+    mov qword ptr [rsp+176], rax                    # chain_buf
+    mov rcx, qword ptr [rsp+144]                    # leaf_len
+    mov dword ptr [rax], ecx
+    lea rdi, [rax+4]; lea rsi, [rbx+XTLS_CERT_DER]; mov rdx, rcx; call xpe_memcpy
+    mov rax, qword ptr [rsp+144]; add rax, 4
+    mov qword ptr [rsp+184], rax                    # chain_off
+    mov qword ptr [rsp+192], 1                      # chain_cnt = 1 (leaf)
+.Lxsc_chain_lp:
+    cmp qword ptr [rsp+192], 16; jae .Lxsc_chain_done
+    mov rax, qword ptr [rsp+184]
+    cmp rax, 32764; jae .Lxsc_fail
+    mov rdi, r12
+    mov rsi, qword ptr [rsp+176]; add rsi, rax; add rsi, 4
+    mov edx, 32764; sub rdx, rax
+    lea rcx, [rip + .Lpem_hdr_cert]
+    lea r8,  [rip + .Lpem_end_cert]
+    call xpe_pem_decode
+    test rax, rax; js .Lxsc_fail                    # malformed intermediate cert
+    jz .Lxsc_chain_done                             # no more CERTIFICATE blocks
+    mov r12, rdx                                    # advance next_pem_ptr
+    mov qword ptr [rsp+200], rax                    # inter_der_len
+    # Validate intermediate cert is a canonical outer DER SEQUENCE
+    mov r8, qword ptr [rsp+184]
+    mov rdi, qword ptr [rsp+176]; lea rdi, [rdi + r8 + 4]
+    lea rsi, [rdi + rax]
+    mov qword ptr [rsp+152], rsi
+    call xpe_der_tlv
+    cmp rax, 0x30; jne .Lxsc_fail
+    cmp r8, qword ptr [rsp+152]; jne .Lxsc_fail
+    mov rcx, qword ptr [rsp+176]
+    mov r8,  qword ptr [rsp+184]
+    mov rax, qword ptr [rsp+200]
+    mov dword ptr [rcx + r8], eax                   # store u32 cert_len
+    add rax, 4
+    add qword ptr [rsp+184], rax
+    inc qword ptr [rsp+192]
+    jmp .Lxsc_chain_lp
+.Lxsc_chain_done:
+    mov rax, qword ptr [rsp+176]; mov qword ptr [rbx+XTLS_CHAIN_PTR], rax
+    mov rax, qword ptr [rsp+192]; mov qword ptr [rbx+XTLS_CHAIN_CNT], rax
+.Lxsc_ok:
     xor eax, eax; jmp .Lxsc_ret
 
-.Lxsc_autogen:
-    cmp qword ptr [rbx+XTLS_KEY_TYPE], 0; jne .Lxsc_err
+.Lxsc_auto:
+    # Auto-generate unique RFC 5280 Ed25519 self-signed dev cert (#686)
+    lea rdi, [rbx+XTLS_KEY_PRIV]; mov esi, 32; call xpe_getrandom
+    test rax, rax; jnz .Lxsc_fail
+    lea rdi, [rbx+XTLS_KEY_PRIV]; lea rsi, [rbx+XTLS_ED_PUB]; call xpe_ed25519_pub_raw
     lea r12, [rbx+XTLS_CERT_DER]
     mov byte ptr [r12+0], 0x30; mov byte ptr [r12+1], 0x82
     mov byte ptr [r12+2], 0x01; mov byte ptr [r12+3], 0x3c
     lea rdi, [r12+4]; lea rsi, [rip + .Lx509_tbs_tmpl]; mov edx, 242; call xpe_memcpy
     lea rdi, [r12+14]; mov esi, 20; call xpe_getrandom
-    test rax, rax; jnz .Lxsc_err
+    test rax, rax; jnz .Lxsc_fail
     and byte ptr [r12+14], 0x3f; or byte ptr [r12+14], 0x40
     lea rdi, [r12+119]; lea rsi, [rbx+XTLS_ED_PUB]; mov edx, 32; call xpe_memcpy
     lea rdi, [rbx+XTLS_ED_PUB]; mov esi, 32; lea rdx, [r12+166]; call xpe_sha1_raw
@@ -1159,20 +1466,28 @@ xpe_tls_setup_cert:
     mov qword ptr [rbx+XTLS_CERT_LEN], 320
     xor eax, eax; jmp .Lxsc_ret
 
-.Lxsc_err:
-    mov rax, -1
+.Lxsc_fail:
+    test rbx, rbx; jz 9f
+    mov qword ptr [rbx+XTLS_CHAIN_PTR], 0
+    mov qword ptr [rbx+XTLS_CHAIN_CNT], 0
+    lea rdi, [rbx+XTLS_KEY_PRIV]; xor esi, esi; mov edx, 1096; call xpe_memset
+9:  mov rax, -1
 .Lxsc_ret:
-    mov r12, rax
-    mov rdi, rsp; xor esi, esi; mov edx, 224; call xpe_memset
+    mov r12, rax                                    # preserve return value across xpe_memset
+    mov rdi, rsp; xor esi, esi; mov edx, 128; call xpe_memset
     mov rax, r12
-    add rsp, 288; pop r12; pop rbx; pop rbp; ret
+    add rsp, 208; pop r12; pop rbx; pop rbp; ret
 
-.Lxoid_ed25519:
-    .byte 0x06,0x03,0x2b,0x65,0x70
-.Lxoid_p256:
-    .byte 0x06,0x08,0x2a,0x86,0x48,0xce,0x3d,0x03,0x01,0x07
-.Lxsec1_ec_hdr:
-    .byte 0x02,0x01,0x01,0x04,0x20
+.Lpem_hdr_cert:
+    .asciz "-----BEGIN CERTIFICATE-----"
+.Lpem_end_cert:
+    .asciz "-----END CERTIFICATE-----"
+.Lpem_hdr_key:
+    .asciz "-----BEGIN PRIVATE KEY-----"
+.Lpem_end_key:
+    .asciz "-----END PRIVATE KEY-----"
+.Led25519_spki_hdr:
+    .byte 0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x03,0x21,0x00
 .Lx509_tbs_tmpl:
     .byte 0x30,0x81,0xef,0xa0,0x03,0x02,0x01,0x02,0x02,0x14,0x41,0x00,0x00,0x00,0x00,0x00
     .byte 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x30,0x05

@@ -1051,7 +1051,13 @@ luma_entry:
     cmp qword ptr [rip + g_target], TARGET_ESP32S3_C
     je .Lcheck_component
     cmp qword ptr [rip + g_target], TARGET_KERNEL_C
+    je .Lcheck_component
+    cmp qword ptr [rip + g_target], TARGET_ARM_CM
     jne 1f
+    call cortex_m_check
+    test rax, rax
+    jnz .Lexit_fail
+    jmp 1f
 .Lcheck_component:
     call kernel_c_emit
     test rax, rax
@@ -1616,17 +1622,27 @@ run_one_test_file:
 .Lcf_write_back:
     cmp r9, SRC_BUF_CAP
     jae .Lcf_source_large
+.if HOST_WIN64 == 0
     mov rdi, rbx
     mov rsi, qword ptr [rip + g_out_buf]
     mov rdx, r9
-.if (HOST_FREEBSD == 0) && (HOST_WIN64 == 0)
     call fmt_replace_source
 .else
+    push r9
+    mov rdi, rbx
+    call sys_replace_mode
+    pop r9
+    test eax, eax
+    js .Lcf_write_fail
+    mov rdi, rbx
+    mov rsi, qword ptr [rip + g_out_buf]
+    mov rdx, r9
     mov ecx, 0644
     call write_entire_file
 .endif
     test rax, rax
     jns .Lcf_next_file
+.Lcf_write_fail:
     lea rsi, [rip + .Lfmt_write_err]
     jmp .Lcf_file_err
 .Lcf_source_large:
@@ -2825,33 +2841,7 @@ is_dir_path:
 .if HOST_WIN64
     jmp win64_is_dir
 .else
-    push rbx
-    mov esi, O_RDONLY
-    xor edx, edx
-    call sys_open
-    test rax, rax
-    js .Lidp_no
-    mov rbx, rax
-    sub rsp, 16
-    mov rdi, rbx
-    mov rsi, rsp
-    mov edx, 1
-    call sys_read
-    add rsp, 16
-    push rax
-    mov rdi, rbx
-    call sys_close
-    pop rax
-    test rax, rax
-    js .Lidp_yes
-.Lidp_no:
-    xor eax, eax
-    pop rbx
-    ret
-.Lidp_yes:
-    mov eax, 1
-    pop rbx
-    ret
+    jmp sys_is_dir
 .endif
 
 # list_dir_lm_files(rdi=dir_path) -> rax=byte length in m_test_list_buf (0 if none) (#294)

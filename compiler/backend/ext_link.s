@@ -6,7 +6,7 @@
 .intel_syntax noprefix
 .include "compiler/common/defs.inc"
 
-.equ EXT_MAX_SECTIONS, 400
+.equ EXT_MAX_SECTIONS, 1024
 .equ EXT_SEC,     6                         # section table: after three counts
 .equ EXT_ENTRY,   6                         # bytes in one table entry
 .equ EXT_ALWAYS,  0x4000                    # bits in the alignment of a section
@@ -60,6 +60,8 @@ ext_link:
     # Unpack past that point; sections then only ever move down.
     add rax, 127
     and rax, -64
+    cmp rax, CODE_BUF_CAP
+    ja .Lext_code_full
     mov qword ptr [rbp - 72], rax
     mov qword ptr [rip + g_code_len], rax
     call emit_lz_code
@@ -342,3 +344,6 @@ ext_reloc:
 5:  or esi, eax
     mov dword ptr [r10 + rdi], esi
     ret
+
+.Lext_code_full:
+    call fatal_code_too_large

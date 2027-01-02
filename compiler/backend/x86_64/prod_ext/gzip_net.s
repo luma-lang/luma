@@ -953,6 +953,7 @@ xpe_dns_query:
     # [rsp+1024]: fd, [rsp+1032]: pkt_len, [rsp+1040]: attempt
     # [rsp+1048]: end pointer, [rsp+1056..1151]: three sockaddr slots
     mov r12, rdi; mov r13d, esi; mov r14, rdx
+    test r12, r12; jz .Lxdns_fail
     # 1. Literal IP fast path (never send IP literals or IPv6 zones to DNS, #676)
     cmp r13d, 1; jne 1f
     mov rdi, r12; mov rsi, r14; call xpe_parse_ipv4; test eax, eax; jnz .Lxdns_ok
@@ -990,12 +991,12 @@ xpe_dns_query:
     mov r9, r8
 51: mov al, byte ptr [r9]; test al, al; jz 52f; cmp al, '.'; je 52f; inc r9; jmp 51b
 52: mov r10, r9; sub r10, r8; test r10, r10; jz .Lxdns_fail; cmp r10, 63; ja .Lxdns_fail
-    lea rax, [rbx + r10 + 2]                    # size including length and root octets
-    cmp rax, 12 + 255; ja .Lxdns_fail
+    lea rax, [rbx + r10 + 6]; cmp rax, 271; ja .Lxdns_fail # RFC 1035: 12B hdr + <=255B QNAME + 4B QTYPE/QCLASS <= 271
     mov byte ptr [rsp + rbx], r10b; inc rbx
     lea rdi, [rsp + rbx]; mov rsi, r8; mov rdx, r10; push r9; push r10; call xpe_memcpy; pop r10; pop r9
     add rbx, r10; mov r8, r9; cmp byte ptr [r8], 0; je 6f; inc r8; jmp 5b
-6:  mov byte ptr [rsp + rbx], 0; inc rbx
+6:  cmp rbx, 12; je .Lxdns_fail
+    mov byte ptr [rsp + rbx], 0; inc rbx
     mov eax, r13d; xchg al, ah; mov word ptr [rsp + rbx], ax; add rbx, 2
     mov word ptr [rsp + rbx], 0x0100; add rbx, 2
     mov qword ptr [rsp + 1032], rbx             # pkt_len

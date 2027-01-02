@@ -6,7 +6,7 @@
 
 SEC_TEXT
 
-.if (HOST_FREEBSD == 0) && (HOST_WIN64 == 0)
+.if HOST_WIN64 == 0
 .macro rf_call name
     call sys_\name
 .endm

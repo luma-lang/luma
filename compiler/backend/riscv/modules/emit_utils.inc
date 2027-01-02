@@ -7,11 +7,16 @@
 riscv_emit32:
 rv_emit32:
     mov rax, qword ptr [rip + g_code_len]
+    cmp rax, CODE_BUF_CAP - 4
+    ja .Lrv_code_full
     mov rcx, qword ptr [rip + g_code_buf]
     mov dword ptr [rcx + rax], edi
     add rax, 4
     mov qword ptr [rip + g_code_len], rax
     ret
+
+.Lrv_code_full:
+    call fatal_code_too_large
 
 # rv_add_rodata(rdi=ptr, rsi=len) -> rax (offset in g_rodata_buf, NUL-terminated)
 rv_add_rodata:
@@ -21,6 +26,10 @@ rv_add_rodata:
     mov r13, rdi
     mov r12, rsi
     mov rbx, qword ptr [rip + g_rodata_len]
+    mov rcx, RODATA_BUF_CAP
+    sub rcx, rbx
+    cmp r12, rcx
+    jae .Lrv_rodata_full
     mov rax, qword ptr [rip + g_rodata_buf]
     lea rdi, [rax + rbx]
     mov rsi, r13
@@ -36,6 +45,9 @@ rv_add_rodata:
     pop r12
     pop rbx
     ret
+
+.Lrv_rodata_full:
+    call fatal_rodata_too_large
 
 # rv_r(edi=op, esi=f3, edx=f7, ecx=rd, r8d=rs1, r9d=rs2)
 rv_r:
@@ -722,18 +734,35 @@ rv_emit_agg_copy:
     pop rbx
     ret
 
-# Assignment and return of a local collection transfers its ownership.
-# The source descriptor is empty afterwards, including its old capacity.
-rv_emit_assign_copy:
-    cmp r14b, TY_SB; jb 2f
-    cmp r14b, TY_SET; ja 2f
-    mov rcx, qword ptr [r12 + NODE_OFF_A]
-    shl rcx, NODE_SHIFT; add rcx, qword ptr [rip + g_nodes]
-    cmp dword ptr [rcx + NODE_OFF_KIND], NODE_IDENT; jne 2f
-    mov edi, dword ptr [rcx + NODE_OFF_SYM]; call rv_var_type
-    test eax, VMETA_BYREF; jnz 3f               # borrowed sources need a clone
+# Move a 24-byte collection descriptor from [a1] to [a2] and zero [a1].
+# If edi != 0, first free [a2] (skipping everything on self-assignment).
+rv_emit_col_move:
+    test edi, edi; jz 1f
+    mov edi, 0; mov esi, RV_A1; mov edx, RV_A2; call rv_emit_b_long; push rax
     WORDS
-    RV64_B 0, RV_A1, RV_A2, 40 # self-assignment
+    RV64_ADDI RV_SP, RV_SP, -16
+    RV64_SD RV_A1, RV_SP, 0
+    RV64_SD RV_A2, RV_SP, 8
+    RV64_ADDI RV_A0, RV_A2, 0
+    WORDS_END
+    mov edi, HELPER_VEC_FREE; call rv_emit_call_helper
+    WORDS
+    RV64_LD RV_A1, RV_SP, 0
+    RV64_LD RV_A2, RV_SP, 8
+    RV64_ADDI RV_SP, RV_SP, 16
+    RV64_LD RV_T0, RV_A1, 0
+    RV64_LD RV_T1, RV_A1, 8
+    RV64_LD RV_T2, RV_A1, 16
+    RV64_SD RV_T0, RV_A2, 0
+    RV64_SD RV_T1, RV_A2, 8
+    RV64_SD RV_T2, RV_A2, 16
+    RV64_SD RV_ZERO, RV_A1, 0
+    RV64_SD RV_ZERO, RV_A1, 8
+    RV64_SD RV_ZERO, RV_A1, 16
+    WORDS_END
+    pop rdi; mov rsi, qword ptr [rip + g_code_len]; jmp rv_patch_j
+1:
+    WORDS
     RV64_LD RV_T0, RV_A1, 0
     RV64_LD RV_T1, RV_A1, 8
     RV64_LD RV_T2, RV_A1, 16
@@ -745,6 +774,198 @@ rv_emit_assign_copy:
     RV64_SD RV_ZERO, RV_A1, 16
     WORDS_END
     ret
+
+# rv_ty_owns_col_depth(edi=type, esi=depth) -> eax (1 if type is or transitively contains an owned collection)
+rv_ty_owns_col:
+    xor esi, esi
+rv_ty_owns_col_depth:
+    movzx ecx, dil
+    cmp ecx, TY_SB; jb 1f
+    cmp ecx, TY_SLICE_BASE; jae 1f
+    mov eax, 1
+    ret
+1:  cmp esi, 16; jae 9f
+    cmp ecx, TY_RES_BASE; jb 9f
+    cmp ecx, TY_STRUCT_BASE; jae 2f
+    push rbx; push r12
+    mov ebx, esi; inc ebx
+    sub ecx, TY_RES_BASE
+    shl rcx, RES_SHIFT
+    lea r12, [rip + g_results]
+    add r12, rcx
+    mov edi, dword ptr [r12 + RES_OFF_OK_TY]; mov esi, ebx; call rv_ty_owns_col_depth
+    test eax, eax; jnz 8f
+    mov edi, dword ptr [r12 + RES_OFF_ERR_TY]; mov esi, ebx; call rv_ty_owns_col_depth
+8:  pop r12; pop rbx
+    ret
+2:  cmp ecx, TY_ENUM_BASE; jae 9f
+    push rbx; push r12; push r13; push r14
+    mov r14d, esi; inc r14d
+    sub ecx, TY_STRUCT_BASE
+    shl rcx, STRUCT_SHIFT
+    lea rax, [rip + g_structs]
+    mov ebx, dword ptr [rax + rcx + STRUCT_OFF_FSTART]
+    mov r12d, dword ptr [rax + rcx + STRUCT_OFF_FCOUNT]
+    add r12d, ebx
+    lea r13, [rip + g_sfields]
+3:  cmp ebx, r12d; jae 4f
+    mov rax, rbx; shl rax, SFIELD_SHIFT
+    mov edi, dword ptr [r13 + rax + SFIELD_OFF_TYPE]
+    mov esi, r14d; call rv_ty_owns_col_depth
+    test eax, eax; jnz 5f
+    inc ebx; jmp 3b
+4:  xor eax, eax
+5:  pop r14; pop r13; pop r12; pop rbx
+    ret
+9:  xor eax, eax
+    ret
+
+# rv_res_col_mask(edi=type) -> eax: bit 0 = ok_ty is collection, bit 1 = err_ty is collection
+rv_res_col_mask:
+    movzx ecx, dil
+    xor eax, eax
+    cmp ecx, TY_RES_BASE; jb 9f
+    cmp ecx, TY_STRUCT_BASE; jae 9f
+    sub ecx, TY_RES_BASE
+    shl rcx, RES_SHIFT
+    lea rdx, [rip + g_results]
+    movzx esi, byte ptr [rdx + rcx + RES_OFF_OK_TY]
+    cmp esi, TY_SB; jb 1f
+    cmp esi, TY_SLICE_BASE; jae 1f
+    or eax, 1
+1:  movzx esi, byte ptr [rdx + rcx + RES_OFF_ERR_TY]
+    cmp esi, TY_SB; jb 9f
+    cmp esi, TY_SLICE_BASE; jae 9f
+    or eax, 2
+9:  ret
+
+# rv_node_is_byref(rdi=node_idx) -> eax (1 if expr reads from a VMETA_BYREF var)
+rv_node_is_byref:
+1:  cmp rdi, -1; je 9f
+    shl rdi, NODE_SHIFT; add rdi, qword ptr [rip + g_nodes]
+    mov ecx, dword ptr [rdi + NODE_OFF_KIND]
+    cmp ecx, NODE_TRY_OP; je 10f
+    cmp ecx, NODE_FIELD; jne 2f
+10: mov rdi, qword ptr [rdi + NODE_OFF_A]
+    jmp 1b
+2:  cmp ecx, NODE_IDENT; je 20f
+    cmp ecx, NODE_INDEX; jne 9f
+20: mov edi, dword ptr [rdi + NODE_OFF_SYM]
+    call rv_var_type
+    test eax, VMETA_BYREF; jz 9f
+    mov eax, 1
+    ret
+9:  xor eax, eax
+    ret
+
+# rv_emit_res_free(edi=mask): free active collection payload in Result at [a0]
+rv_emit_res_free:
+    cmp edi, 3; je 3f
+    cmp edi, 1; jne 2f
+    WORDS
+    RV64_LD RV_T0, RV_A0, 0
+    RV64_B 1, RV_T0, RV_ZERO, 16
+    RV64_ADDI RV_A0, RV_A0, 8
+    WORDS_END
+    mov edi, HELPER_VEC_FREE; jmp rv_emit_call_helper
+2:  WORDS
+    RV64_LD RV_T0, RV_A0, 0
+    RV64_B 0, RV_T0, RV_ZERO, 16
+    RV64_ADDI RV_A0, RV_A0, 8
+    WORDS_END
+    mov edi, HELPER_VEC_FREE; jmp rv_emit_call_helper
+3:  RV64_ADDI RV_A0, RV_A0, 8
+    mov edi, HELPER_VEC_FREE; jmp rv_emit_call_helper
+
+# rv_emit_drop_var(edi=var_id): free var if it owns a collection or Result<Collection>
+rv_emit_drop_var:
+    push rbx
+    mov ebx, edi
+    call rv_var_type
+    test eax, VMETA_BYREF; jnz 9f
+    movzx ecx, al
+    cmp ecx, TY_SB; jb 1f
+    cmp ecx, TY_SLICE_BASE; jae 1f
+    mov edi, ebx; mov esi, RV_A0; call rv_lea_var
+    mov edi, HELPER_VEC_FREE; call rv_emit_call_helper
+    jmp 9f
+1:  mov edi, eax; call rv_res_col_mask
+    test eax, eax; jz 9f
+    push rax
+    mov edi, ebx; mov esi, RV_A0; call rv_lea_var
+    pop rdi
+    call rv_emit_res_free
+9:  pop rbx
+    ret
+
+# Move a Result holding an owned collection from [a1] to [a2] and empty [a1]'s payload.
+# edi=free_dst, esi=res_size (multiple of 8), edx=mask (1=ok, 2=err, 3=both).
+rv_emit_res_move:
+    push rbx; push r12; push r13
+    mov ebx, esi
+    mov r12d, edx
+    mov r13, -1
+    test edi, edi; jz 1f
+    mov edi, 0; mov esi, RV_A1; mov edx, RV_A2; call rv_emit_b_long
+    mov r13, rax
+    WORDS
+    RV64_ADDI RV_SP, RV_SP, -16
+    RV64_SD RV_A1, RV_SP, 0
+    RV64_SD RV_A2, RV_SP, 8
+    RV64_ADDI RV_A0, RV_A2, 0
+    WORDS_END
+    mov edi, r12d; call rv_emit_res_free
+    WORDS
+    RV64_LD RV_A1, RV_SP, 0
+    RV64_LD RV_A2, RV_SP, 8
+    RV64_ADDI RV_SP, RV_SP, 16
+    WORDS_END
+1:  RV64_ADDI RV_T2, RV_A1, 0
+    mov edi, ebx; call rv_emit_agg_copy
+    cmp r12d, 3; je 3f
+    cmp r12d, 1; jne 2f
+    WORDS
+    RV64_LD RV_T0, RV_T2, 0
+    RV64_B 1, RV_T0, RV_ZERO, 16
+    RV64_SD RV_ZERO, RV_T2, 8
+    RV64_SD RV_ZERO, RV_T2, 16
+    RV64_SD RV_ZERO, RV_T2, 24
+    WORDS_END
+    jmp 4f
+2:  WORDS
+    RV64_LD RV_T0, RV_T2, 0
+    RV64_B 0, RV_T0, RV_ZERO, 16
+    RV64_SD RV_ZERO, RV_T2, 8
+    RV64_SD RV_ZERO, RV_T2, 16
+    RV64_SD RV_ZERO, RV_T2, 24
+    WORDS_END
+    jmp 4f
+3:  WORDS
+    RV64_SD RV_ZERO, RV_T2, 8
+    RV64_SD RV_ZERO, RV_T2, 16
+    RV64_SD RV_ZERO, RV_T2, 24
+    WORDS_END
+4:  cmp r13, -1; je 5f
+    mov edi, r13d; mov rsi, qword ptr [rip + g_code_len]; call rv_patch_j
+5:  pop r13; pop r12; pop rbx
+    ret
+
+# Assignment and return of a collection (or Result holding one) transfers ownership
+# and frees the previous destination buffer. The source descriptor is emptied afterwards.
+rv_emit_assign_copy:
+    movzx eax, r14b
+    cmp eax, TY_SB; jb 20f
+    cmp eax, TY_SLICE_BASE; jae 20f
+    mov rdi, qword ptr [r12 + NODE_OFF_A]; call rv_node_is_byref
+    test eax, eax; jnz 3f                      # borrowed sources need a clone
+    mov edi, 1; jmp rv_emit_col_move
+20: mov edi, r14d; call rv_res_col_mask
+    test eax, eax; jz 2f
+    push rax
+    mov rdi, qword ptr [r12 + NODE_OFF_A]; call rv_node_is_byref
+    pop rdx
+    test eax, eax; jnz 3f                      # borrowed Result<Collection> needs a clone
+    mov edi, 1; mov esi, r13d; jmp rv_emit_res_move
 2:  mov edi, r13d; jmp rv_emit_agg_copy
 3:  mov rdi, r12; jmp backend_unsupported_expr
 

@@ -13,16 +13,16 @@ SUFFIX = ".exe" if os.name == "nt" else ""
 PROGRAMS = ("string_lifetime", "string_scan", "reduction_order", "float_struct", "math",
             "enums_switch", "enum_match_payload",
             "large_fixed_arrays", "radix_sort", "net_strings", "net_concurrent_recv", "slice_fold", "mask_width",
-            "index_updates", "range_folds", "checked_loops", "ascii_case", "vec_append",
+            "index_updates", "range_folds", "checked_loops", "ascii_case", "vec_append", "array_copy",
             "vec_sum", "vec_slice_args", "opt_edge_cases", "str_reclaim", "optional_length",
-            "borrowed_containers", "rand_reduction", "unsigned_math", "short_circuit",
+            "borrowed_containers", "rand_reduction", "unsigned_math", "short_circuit", "arm64_loop_alias",
             "expression_calls", "float_expressions", "contextual_names", "inline_alias",
             "inline_trailing_branch", "inline_budget",
             "template_strings", "struct_methods", "generics", "generics_cross_file", "functional",
             "vec_opt_agg", "memory_intrinsics", "frame_copy", "shift_assign", "frame_operands",
             "signed_constants", "mut_struct_fields", "nested_structs", "early_continue",
             "string_mutation", "string_rewind", "slice_range_guards", "str_range_copy",
-            "str_range_equal", "large_switch_match", "trial_division", "ifconv2",
+            "str_range_equal", "large_switch_match", "async_task_args", "trial_division", "ifconv2",
             "remainder_loop", "mul_bound", "u64_u8_ops", "loop_ranges", "par_stress",
             "loop_opt_matchers", "arm64_f64_peel", "arm64_fast_paths", "arm64_loop_near_misses",
             "int_types", "issue_636")
@@ -47,7 +47,8 @@ TRAPS = ("string_rebind", "overflow_parallel_prefix", "overflow_mod_prefix",
          "index_str_hash_oob", "index_vec_horner_oob", "index_slice_horner_oob", "index_cond_swap_oob",
          "index_zerofill", "overflow_fib93",
          "overflow_frame_product", "overflow_wide_multiplier", "shift_multiplier_range",
-         "inline_argument", "inline_order", "overflow_collatz_u8", "overflow_neg_literal")
+         "inline_argument", "inline_order", "overflow_collatz_u8", "overflow_neg_literal",
+         "index_bsearch_same_bound")
 
 
 def check_new_project(luma, root):
@@ -140,6 +141,10 @@ def main():
                                        check=True, timeout=120)
                         passed += 1
                         print("PASS", test)
+                subprocess.run([sys.executable, "-B", ROOT / "tests/regressions/table_limits.py", build[0]],
+                               check=True, timeout=180)
+                passed += 1
+                print("PASS token, AST node, and string pool limits")
                 subprocess.run([sys.executable, ROOT / "tests/net/readable.py", build[0]],
                                check=True, timeout=60)
                 passed += 1
@@ -147,6 +152,9 @@ def main():
                     subprocess.run([sys.executable, ROOT / f"examples/{project}/tests/integration.py",
                                     "--luma", build[0]], check=True, timeout=120)
                     passed += 1
+                subprocess.run([sys.executable, ROOT / "tests/regressions/code_buffer_limit.py",
+                                build[0]], check=True, timeout=240)
+                passed += 1
             check_new_project(build[0], Path(tmp))
             passed += 1
             print("PASS new project, native builds, run and test discovery")
@@ -157,12 +165,38 @@ def main():
             check_formatter(build[0], Path(tmp))
             passed += 1
             print("PASS formatter pipes and read-only output")
+            subprocess.run([sys.executable, ROOT / "tests/regressions/struct_size_limit.py", build[0]],
+                           check=True, timeout=60)
+            passed += 1
+            print("PASS struct size limit and boundary checks")
 
         if sys.platform == "darwin" and args.target in (None, "macos-x86_64", "macos-arm64"):
             subprocess.run([sys.executable, "-B", ROOT / "tests/net/http_workers.py",
                             build[0], *build[2:]], check=True, timeout=60)
             passed += 1
             print("PASS fork parent and child results")
+            subprocess.run([sys.executable, "-B", ROOT / "tests/net/tls_cert_validation.py",
+                            build[0], *build[2:]], check=True, timeout=90)
+            passed += 1
+            print("PASS tls certificate and key validation")
+            subprocess.run([sys.executable, "-B", ROOT / "tests/net/dtls_record_bounds.py",
+                            build[0], *build[2:]], check=True, timeout=120)
+            passed += 1
+            subprocess.run([sys.executable, "-B", ROOT / "tests/net/dns_limits.py",
+                            build[0], *build[2:]], check=True, timeout=60)
+            passed += 1
+            print("PASS DNS host name length and label limits")
+
+        if (args.target in (None, "x86_64", "linux-arm64", "macos-x86_64", "macos-arm64") and
+                not (not args.target and SUFFIX == ".exe")):
+            cmd = [sys.executable, "-B", ROOT / "tests/regressions/prod_ext_fp_regs.py", build[0]]
+            if args.target:
+                cmd.extend(["--target", args.target])
+            if runner:
+                cmd.extend(["--runner", *runner])
+            subprocess.run(cmd, check=True, timeout=180)
+            passed += 1
+            print("PASS production runtime floating-point register preservation")
 
         if args.target == "macos-x86_64":
             subprocess.run([sys.executable, ROOT / "tests/net/readable.py", build[0],

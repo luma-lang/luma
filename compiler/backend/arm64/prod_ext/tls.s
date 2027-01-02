@@ -230,7 +230,17 @@ tls_send_hs:
     bl tls_tr_append
     cmp x0, #0
     b.lt 9f
-3:  mov x0, x23
+3:  ldr x9, [x23, #TLS_IS_DTLS] // is_dtls? save in flight buffer (PR #922)!
+    cbz x9, 4f
+    mov x0, x23
+    mov x1, #0x16
+    ldr x2, [x23, #TLS_WRITE_EPOCH]
+    ldr x3, [x23, #TLS_ENC_ACTIVE]
+    and x3, x3, #1              // enc_flag
+    mov x4, x28
+    mov x5, x26
+    bl dtls_flight_add
+4:  mov x0, x23
     mov x1, #0x16
     mov x2, x28
     mov x3, x26
@@ -243,11 +253,748 @@ tls_send_hs:
     ldp x29, x30, [sp], #64
     ret
 
+// ============================================================================
+// 1b. DTLS Flight, Reassembly, Retransmission & Timeout Layer (RFC 6347, PR #922)
+//     dtls_st pointer at conn+TLS_DTLS_ST (2048B arena-allocated on first DTLS op):
+//       +0   : rx_next_seq       +8  : flight_cnt        +16 : flight_dir
+//       +24  : flight_rx_started +32 : in_handshake      +40 : poll_timeout_ms
+//       +48  : fin_rtx_cnt       +56 : flight_has_key    +64 : epoch_wseq[4]
+//       +96  : flight_key[32]    +128: flight_iv[16]     +144: flight_mac[32]
+//       +192 : flight_items[16 x 40B] ({rtype, epoch, enc_flag, len, data_ptr})
+//       +832 : reasm_slots[8 x 48B]   ({in_use, mseq, hs_type, mlen, have_bytes, buf_ptr})
+//     Retransmission schedule: 250ms, 500ms, 1000ms, 2000ms, 4000ms (total ~7.75s)
+// ============================================================================
+// dtls_ensure_state(x0=conn) -> x0=dtls_st
+dtls_ensure_state:
+    add x14, x0, #TLS_HI_BASE
+    ldr x9, [x14, #(TLS_DTLS_ST - TLS_HI_BASE)]
+    cbz x9, 1f
+    mov x0, x9
+    ret
+1:  stp x29, x30, [sp, #-32]!
+    mov x29, sp
+    stp x23, x24, [sp, #16]
+    mov x23, x0
+    mov x0, #2048
+    blr x20
+    mov x24, x0
+    cbz x24, 9f
+    mov w1, #0
+    mov x2, #2048
+    bl pe_memset
+    mov x9, #1
+    str x9, [x24, #32]      // in_handshake = 1
+    add x14, x23, #TLS_HI_BASE
+    str x24, [x14, #(TLS_DTLS_ST - TLS_HI_BASE)]
+9:  mov x0, x24
+    ldp x23, x24, [sp, #16]
+    ldp x29, x30, [sp], #32
+    ret
+
+// dtls_handshake_done(x0=conn)
+dtls_handshake_done:
+    ldr x9, [x0, #TLS_IS_DTLS]
+    cbz x9, 1f
+    add x14, x0, #TLS_HI_BASE
+    ldr x9, [x14, #(TLS_DTLS_ST - TLS_HI_BASE)]
+    cbz x9, 1f
+    str xzr, [x9, #32]      // in_handshake = 0
+    str xzr, [x9, #16]      // flight_dir = 0
+    str xzr, [x9, #24]      // flight_rx_started = 0
+    str xzr, [x9, #48]      // fin_rtx_cnt = 0
+1:  ret
+
+// dtls_flight_add(x0=conn, x1=rtype, x2=epoch, x3=enc_flag, x4=payload, x5=len)
+dtls_flight_add:
+    stp x29, x30, [sp, #-80]!
+    mov x29, sp
+    stp x23, x24, [sp, #16]
+    stp x25, x26, [sp, #32]
+    stp x27, x28, [sp, #48]
+    mov x23, x0             // conn
+    mov x24, x1             // rtype
+    mov x25, x2             // epoch
+    mov x26, x3             // enc_flag
+    mov x27, x4             // payload
+    str x5, [sp, #64]       // len
+    bl dtls_ensure_state
+    mov x28, x0             // st
+    cbz x28, 9f
+    ldr x9, [x28, #16]      // flight_dir
+    cbnz x9, 1f
+    str xzr, [x28, #8]      // flight_cnt = 0
+    mov x9, #1
+    str x9, [x28, #16]      // flight_dir = 1
+    str xzr, [x28, #56]     // flight_has_key = 0
+    str xzr, [x28, #48]     // fin_rtx_cnt = 0
+1:  ldr x9, [x28, #8]       // cnt
+    cmp x9, #16
+    b.hs 9f
+    ldr x0, [sp, #64]
+    add x0, x0, #16
+    blr x20
+    cbz x0, 9f
+    str x0, [sp, #72]       // copy
+    mov x1, x27
+    ldr x2, [sp, #64]
+    bl pe_memcpy
+    ldr x9, [x28, #8]       // cnt
+    lsl x10, x9, #5
+    add x10, x10, x9, lsl #3 // cnt * 40
+    add x10, x10, #192
+    add x10, x28, x10       // item ptr
+    str x24, [x10, #0]      // rtype
+    str x25, [x10, #8]      // epoch
+    str x26, [x10, #16]     // enc_flag
+    ldr x11, [sp, #64]
+    str x11, [x10, #24]     // len
+    ldr x11, [sp, #72]
+    str x11, [x10, #32]     // data_ptr
+    add x9, x9, #1
+    str x9, [x28, #8]
+    cbz x26, 9f
+    ldr x9, [x28, #56]      // flight_has_key
+    cbnz x9, 9f
+    mov x9, #1
+    str x9, [x28, #56]
+    add x0, x28, #96
+    add x1, x23, #TLS_WRITE_KEY
+    mov x2, #32
+    bl pe_memcpy
+    add x0, x28, #128
+    add x1, x23, #TLS_WRITE_IV
+    mov x2, #16
+    bl pe_memcpy
+    add x0, x28, #144
+    add x1, x23, #TLS_WRITE_MAC
+    mov x2, #32
+    bl pe_memcpy
+9:  ldp x27, x28, [sp, #48]
+    ldp x25, x26, [sp, #32]
+    ldp x23, x24, [sp, #16]
+    ldp x29, x30, [sp], #80
+    ret
+
+// dtls_retransmit_flight(x0=conn) -> x0=0|-1
+dtls_retransmit_flight:
+    stp x29, x30, [sp, #-160]!
+    mov x29, sp
+    stp x23, x24, [sp, #16]
+    stp x25, x26, [sp, #32]
+    stp x27, x28, [sp, #48]
+    mov x23, x0
+    bl dtls_ensure_state
+    mov x24, x0             // st
+    cbz x24, .Ldrf_ok
+    ldr x26, [x24, #8]      // flight_cnt
+    cbz x26, .Ldrf_ok
+    ldr x27, [x23, #TLS_ENC_ACTIVE] // saved enc_active
+    ldr x28, [x23, #TLS_WRITE_EPOCH] // saved write_epoch
+    ldr x9, [x24, #56]      // has_key
+    str x9, [sp, #144]
+    cbz x9, 1f
+    add x0, sp, #64
+    add x1, x23, #TLS_WRITE_KEY
+    mov x2, #32
+    bl pe_memcpy
+    add x0, sp, #96
+    add x1, x23, #TLS_WRITE_IV
+    mov x2, #16
+    bl pe_memcpy
+    add x0, sp, #112
+    add x1, x23, #TLS_WRITE_MAC
+    mov x2, #32
+    bl pe_memcpy
+1:  mov x25, #0             // i = 0
+2:  cmp x25, x26
+    b.hs 4f
+    lsl x10, x25, #5
+    add x10, x10, x25, lsl #3
+    add x10, x10, #192
+    add x10, x24, x10       // item
+    ldr x11, [x10, #8]      // item.epoch
+    str x11, [x23, #TLS_WRITE_EPOCH]
+    ldr x12, [x10, #16]     // item.enc_flag
+    bic x13, x27, #1
+    and x14, x12, #1
+    orr x13, x13, x14
+    str x13, [x23, #TLS_ENC_ACTIVE]
+    cbz x12, 3f
+    ldr x9, [sp, #144]
+    cbz x9, 3f
+    add x0, x23, #TLS_WRITE_KEY
+    add x1, x24, #96
+    mov x2, #32
+    bl pe_memcpy
+    add x0, x23, #TLS_WRITE_IV
+    add x1, x24, #128
+    mov x2, #16
+    bl pe_memcpy
+    add x0, x23, #TLS_WRITE_MAC
+    add x1, x24, #144
+    mov x2, #32
+    bl pe_memcpy
+    // Invalidate cached write AES key schedule so flight_key takes effect (#538)
+    mov x14, #TLS_WRITE_AES_CTX
+    add x14, x23, x14
+    str xzr, [x14, #336]
+3:  lsl x10, x25, #5
+    add x10, x10, x25, lsl #3
+    add x10, x10, #192
+    add x10, x24, x10
+    mov x0, x23
+    ldr x1, [x10, #0]       // rtype
+    ldr x2, [x10, #32]      // data_ptr
+    ldr x3, [x10, #24]      // len
+    bl tls_send_record
+    cmp x0, #0
+    b.lt 5f
+    add x25, x25, #1
+    b 2b
+4:  mov x25, #0             // status = 0
+    b 6f
+5:  mov x25, #-1            // status = -1
+6:  str x27, [x23, #TLS_ENC_ACTIVE]
+    str x28, [x23, #TLS_WRITE_EPOCH]
+    ldr x9, [sp, #144]
+    cbz x9, 7f
+    add x0, x23, #TLS_WRITE_KEY
+    add x1, sp, #64
+    mov x2, #32
+    bl pe_memcpy
+    add x0, x23, #TLS_WRITE_IV
+    add x1, sp, #96
+    mov x2, #16
+    bl pe_memcpy
+    add x0, x23, #TLS_WRITE_MAC
+    add x1, sp, #112
+    mov x2, #32
+    bl pe_memcpy
+    // Invalidate cached write AES key schedule so restored key takes effect (#538)
+    mov x14, #TLS_WRITE_AES_CTX
+    add x14, x23, x14
+    str xzr, [x14, #336]
+    // Scrub saved write keys from stack
+    add x0, sp, #64
+    mov w1, #0
+    mov x2, #80
+    bl pe_memset
+7:  mov x0, x25
+    b 9f
+.Ldrf_ok:
+    mov x0, #0
+9:  ldp x27, x28, [sp, #48]
+    ldp x25, x26, [sp, #32]
+    ldp x23, x24, [sp, #16]
+    ldp x29, x30, [sp], #160
+    ret
+
+// dtls_reasm_feed(x0=conn, x1=rec_buf, x2=rec_len) -> x0=0(dup/ign)|1(progress)|2(rtx_prev_flight)
+dtls_reasm_feed:
+    stp x29, x30, [sp, #-112]!
+    mov x29, sp
+    stp x23, x24, [sp, #16]
+    stp x25, x26, [sp, #32]
+    stp x27, x28, [sp, #48]
+    // [sp+64]: hs_type, [sp+72]: mlen, [sp+80]: mseq, [sp+88]: foff, [sp+96]: flen, [sp+104]: frag_data
+    mov x23, x0             // conn
+    mov x24, x1             // rec_buf
+    mov x25, x2             // rec_len
+    bl dtls_ensure_state
+    mov x26, x0             // st
+    cbz x26, .Ldrf2_done
+    mov x27, #0             // pos = 0
+    mov x28, #0             // result = 0
+.Ldrf2_lp:
+    add x9, x27, #12
+    cmp x9, x25
+    b.hi .Ldrf2_ret
+    add x10, x24, x27       // p
+    ldrb w11, [x10, #0]     // hs_type
+    str x11, [sp, #64]
+    ldrb w11, [x10, #1]
+    ldrb w12, [x10, #2]
+    ldrb w13, [x10, #3]
+    orr w11, w12, w11, lsl #8
+    orr w11, w13, w11, lsl #8 // mlen
+    str x11, [sp, #72]
+    ldrb w12, [x10, #4]
+    ldrb w13, [x10, #5]
+    orr w12, w13, w12, lsl #8 // mseq
+    str x12, [sp, #80]
+    ldrb w13, [x10, #6]
+    ldrb w14, [x10, #7]
+    ldrb w15, [x10, #8]
+    orr w13, w14, w13, lsl #8
+    orr w13, w15, w13, lsl #8 // foff
+    str x13, [sp, #88]
+    ldrb w14, [x10, #9]
+    ldrb w15, [x10, #10]
+    ldrb w9,  [x10, #11]
+    orr w14, w15, w14, lsl #8
+    orr w14, w9,  w14, lsl #8 // flen
+    str x14, [sp, #96]
+    add x9, x27, #12
+    add x9, x9, x14
+    cmp x9, x25
+    b.hi .Ldrf2_ret         // truncated fragment -> stop parsing record
+    add x15, x10, #12
+    str x15, [sp, #104]     // frag_data
+    mov x27, x9             // advance pos
+
+    // Check mseq vs st->rx_next_seq
+    ldr x9, [x26, #0]       // next_seq
+    cmp x12, x9
+    b.hs .Ldrf2_cur_or_fut
+    // Old message (mseq < next_seq): check if peer retransmitted end of previous flight!
+    ldr x10, [x26, #24]     // flight_rx_started
+    cbnz x10, .Ldrf2_lp
+    add x10, x12, #1
+    cmp x10, x9             // mseq + 1 == next_seq?
+    b.ne .Ldrf2_lp
+    add x10, x13, x14       // foff + flen
+    cmp x10, x11            // == mlen?
+    b.ne .Ldrf2_lp
+    cbnz x28, .Ldrf2_lp
+    mov x28, #2
+    b .Ldrf2_lp
+
+.Ldrf2_cur_or_fut:
+    sub x10, x12, x9        // mseq - next_seq
+    cmp x10, #8
+    b.hs .Ldrf2_lp          // outside 8-message window
+    cmp x11, #8192          // mlen <= 8192
+    b.hi .Ldrf2_lp
+    cmp x13, x11            // foff <= mlen
+    b.hi .Ldrf2_lp
+    sub x10, x11, x13       // mlen - foff
+    cmp x14, x10            // flen <= mlen - foff
+    b.hi .Ldrf2_lp
+    cbz x11, 10f            // zero-length message (mlen==0, flen==0) is valid
+    cbz x14, .Ldrf2_lp      // reject empty fragment (flen==0) for non-zero mlen
+10:
+
+    // Slot ptr = st + 832 + (mseq & 7) * 48
+    and x9, x12, #7
+    lsl x10, x9, #5
+    add x10, x10, x9, lsl #4
+    add x10, x10, #832
+    add x10, x26, x10       // slot ptr
+    ldr x9, [x10, #0]       // in_use
+    cbnz x9, .Ldrf2_existing
+    // Initialize new slot
+    mov x9, #1
+    str x9, [x10, #0]
+    str x12, [x10, #8]      // mseq
+    ldr x9, [sp, #64]
+    str x9, [x10, #16]      // hs_type
+    str x11, [x10, #24]     // mlen
+    str xzr, [x10, #32]     // have_bytes = 0
+    str xzr, [x10, #40]     // buf_ptr = 0
+    cbnz x11, 1f
+    mov x28, #1             // zero-length message (e.g. ServerHelloDone) immediately complete!
+    b .Ldrf2_lp
+1:  lsl x0, x11, #1
+    add x0, x0, #16
+    blr x20
+    // Recompute slot ptr (x10 clobbered by blr x20)
+    ldr x12, [sp, #80]
+    and x9, x12, #7
+    lsl x10, x9, #5
+    add x10, x10, x9, lsl #4
+    add x10, x10, #832
+    add x10, x26, x10
+    cbnz x0, 2f
+    str xzr, [x10, #0]      // alloc failed
+    b .Ldrf2_lp
+2:  str x0, [x10, #40]      // buf_ptr
+    ldr x11, [sp, #72]      // mlen
+    add x0, x0, x11         // seen[] = buf_ptr + mlen
+    mov w1, #0
+    mov x2, x11
+    bl pe_memset
+    // Recompute slot ptr & reload locals
+    ldr x12, [sp, #80]
+    and x9, x12, #7
+    lsl x10, x9, #5
+    add x10, x10, x9, lsl #4
+    add x10, x10, #832
+    add x10, x26, x10
+    ldr x11, [sp, #72]
+    ldr x13, [sp, #88]
+    ldr x14, [sp, #96]
+    b .Ldrf2_copy
+
+.Ldrf2_existing:
+    ldr x9, [x10, #8]
+    cmp x9, x12
+    b.ne .Ldrf2_lp
+    ldr x9, [x10, #16]
+    ldr x15, [sp, #64]
+    cmp x9, x15
+    b.ne .Ldrf2_lp
+    ldr x9, [x10, #24]
+    cmp x9, x11
+    b.ne .Ldrf2_lp
+
+.Ldrf2_copy:
+    cbz x14, .Ldrf2_lp
+    ldr x9, [x10, #40]      // body = slot->buf_ptr
+    cbz x9, .Ldrf2_lp
+    add x15, x9, x11        // seen = body + mlen
+    ldr x12, [x10, #32]     // have_bytes
+    ldr x0, [sp, #104]      // frag_data
+    mov x1, #0              // k = 0
+3:  cmp x1, x14
+    b.hs 4f
+    add x2, x13, x1         // idx = foff + k
+    ldrb w3, [x15, x2]      // seen[idx]
+    cbnz w3, 35f
+    mov w4, #1
+    strb w4, [x15, x2]
+    ldrb w4, [x0, x1]
+    strb w4, [x9, x2]
+    add x12, x12, #1
+    mov x28, #1
+35: add x1, x1, #1
+    b 3b
+4:  str x12, [x10, #32]     // update have_bytes
+    b .Ldrf2_lp
+
+.Ldrf2_done:
+    mov x28, #0
+.Ldrf2_ret:
+    mov x0, x28
+    ldp x27, x28, [sp, #48]
+    ldp x25, x26, [sp, #32]
+    ldp x23, x24, [sp, #16]
+    ldp x29, x30, [sp], #112
+    ret
+
+// dtls_recv_hs(x0=conn, x1=body_out, x2=max_len, x3=add_tr) -> x0=blen|<0, x1=hs_type
+dtls_recv_hs:
+    stp x29, x30, [sp, #-128]!
+    mov x29, sp
+    stp x23, x24, [sp, #16]
+    stp x25, x26, [sp, #32]
+    stp x27, x28, [sp, #48]
+    // [sp+64]: st, [sp+72]: cur_timeout_ms, [sp+80]: retry_cnt, [sp+88]: bad_cnt/body_ptr
+    // [sp+96..107]: canon_hdr12, [sp+112]: rx_cnt
+    mov x23, x0             // conn
+    mov x24, x1             // body_out
+    mov x25, x2             // max_len
+    mov x26, x3             // add_tr
+    bl dtls_ensure_state
+    cbz x0, .Ldrh_err
+    str x0, [sp, #64]       // st
+    ldr x9, [x0, #16]       // flight_dir
+    cbz x9, 1f
+    str xzr, [x0, #16]      // flight_dir = 0
+    str xzr, [x0, #24]      // flight_rx_started = 0
+1:  mov x9, #250
+    str x9, [sp, #72]       // cur_timeout_ms = 250
+    str xzr, [sp, #80]      // retry_cnt = 0
+    str xzr, [sp, #88]      // bad_cnt = 0
+    str xzr, [sp, #112]     // rx_cnt = 0
+
+.Ldrh_check:
+    ldr x9, [sp, #64]       // st
+    ldr x10, [x9, #0]       // rx_next_seq
+    and x11, x10, #7
+    lsl x12, x11, #5
+    add x12, x12, x11, lsl #4
+    add x12, x12, #832
+    add x12, x9, x12        // slot ptr
+    ldr x13, [x12, #0]      // in_use
+    cbz x13, .Ldrh_recv
+    ldr x13, [x12, #8]      // slot->mseq
+    cmp x13, x10
+    b.ne .Ldrh_recv
+    ldr x27, [x12, #24]     // mlen
+    ldr x14, [x12, #32]     // have_bytes
+    cmp x14, x27
+    b.ne .Ldrh_recv
+
+    // Slot complete! Deliver message in order
+    ldr x28, [x12, #16]     // hs_type
+    ldr x15, [x12, #40]     // body_ptr
+    str xzr, [x12, #0]      // release slot
+    add x14, x10, #1
+    str x14, [x9, #0]       // rx_next_seq++
+    mov x14, #1
+    str x14, [x9, #24]      // flight_rx_started = 1
+    cmp x27, x25
+    b.hi .Ldrh_ovf
+    str x15, [sp, #88]      // save body_ptr
+    cbz x26, 2f
+    // RFC 6347 Section 4.2.6: transcript hashes unfragmented 12-byte header (frag_off=0, frag_len=mlen)
+    strb w28, [sp, #96]
+    lsr w11, w27, #16
+    strb w11, [sp, #97]
+    lsr w11, w27, #8
+    strb w11, [sp, #98]
+    strb w27, [sp, #99]
+    lsr w11, w10, #8
+    strb w11, [sp, #100]
+    strb w10, [sp, #101]
+    strb wzr, [sp, #102]
+    strb wzr, [sp, #103]
+    strb wzr, [sp, #104]
+    lsr w11, w27, #16
+    strb w11, [sp, #105]
+    lsr w11, w27, #8
+    strb w11, [sp, #106]
+    strb w27, [sp, #107]
+    mov x0, x23
+    add x1, sp, #96
+    mov x2, #12
+    bl tls_tr_append
+    cmp x0, #0
+    b.lt .Ldrh_ovf
+    cbz x27, 2f
+    mov x0, x23
+    ldr x1, [sp, #88]
+    mov x2, x27
+    bl tls_tr_append
+    cmp x0, #0
+    b.lt .Ldrh_ovf
+2:  cbz x27, 3f
+    mov x0, x24
+    ldr x1, [sp, #88]
+    mov x2, x27
+    bl pe_memcpy
+3:  mov x0, x27
+    mov x1, x28
+    b .Ldrh_ret
+
+.Ldrh_recv:
+    ldr x9, [sp, #64]
+    ldr x10, [sp, #72]      // cur_timeout_ms
+    str x10, [x9, #40]      // st->poll_timeout_ms
+    mov x0, x23
+    mov x14, #TLS_RX_BUF
+    add x1, x23, x14        // scratch = conn->rx_buf (18432B)
+    mov x2, #16384
+    bl tls_recv_record
+    cmn x0, #2              // timeout (-2)?
+    b.eq .Ldrh_timeout
+    cmp x0, #0
+    b.lt .Ldrh_err
+    cmp x1, #0x15           // Alert -> fatal (map to -(1000 + desc), #557)
+    b.eq .Ldrh_alert
+    cmp x1, #0x16
+    b.ne .Ldrh_bad
+    mov x2, x0              // rlen
+    mov x0, x23
+    mov x14, #TLS_RX_BUF
+    add x1, x23, x14
+    bl dtls_reasm_feed
+    cmp x0, #1
+    b.ne 4f
+    ldr x9, [sp, #112]      // rx_cnt (cap progress fragments per message)
+    add x9, x9, #1
+    str x9, [sp, #112]
+    cmp x9, #128
+    b.hs .Ldrh_err
+    b .Ldrh_check
+4:  cmp x0, #2
+    b.ne .Ldrh_bad
+    // Peer retransmitted end of previous flight: retransmit our saved flight!
+    ldr x9, [sp, #88]
+    add x9, x9, #1
+    str x9, [sp, #88]
+    cmp x9, #64
+    b.hs .Ldrh_err
+    mov x0, x23
+    bl dtls_retransmit_flight
+    cmp x0, #0
+    b.lt .Ldrh_err
+    b .Ldrh_check
+
+.Ldrh_timeout:
+    ldr x9, [sp, #80]       // retry_cnt
+    add x9, x9, #1
+    str x9, [sp, #80]
+    cmp x9, #5              // 5 waits: 250+500+1000+2000+4000 = 7750ms
+    b.hs .Ldrh_err
+    ldr x10, [sp, #72]
+    lsl x10, x10, #1
+    mov x11, #4000
+    cmp x10, x11
+    csel x10, x11, x10, hi
+    str x10, [sp, #72]
+    mov x0, x23
+    bl dtls_retransmit_flight
+    cmp x0, #0
+    b.lt .Ldrh_err
+    b .Ldrh_check
+
+.Ldrh_bad:
+    ldr x9, [sp, #88]
+    add x9, x9, #1
+    str x9, [sp, #88]
+    cmp x9, #64
+    b.lo .Ldrh_check
+    b .Ldrh_err
+
+.Ldrh_alert:
+    cmp x0, #2
+    b.lo .Ldrh_err
+    mov x14, #TLS_RX_BUF
+    add x12, x23, x14
+    ldrb w9, [x12, #1]
+    add x0, x9, #1000
+    neg x0, x0
+    mov x1, #0
+    b .Ldrh_ret
+
+.Ldrh_ovf:
+    mov x0, #TLS_ERR_OVERFLOW
+    mov x1, #0
+    b .Ldrh_ret
+
+.Ldrh_err:
+    mov x0, #TLS_ERR_IO
+    mov x1, #0
+.Ldrh_ret:
+    ldp x27, x28, [sp, #48]
+    ldp x25, x26, [sp, #32]
+    ldp x23, x24, [sp, #16]
+    ldp x29, x30, [sp], #128
+    ret
+
+// tls_recv_ccs(x0=conn) -> x0=0 | <0 (preserves peer alert -(1000+desc) & error codes)
+tls_recv_ccs:
+    stp x29, x30, [sp, #-144]!
+    mov x29, sp
+    stp x23, x24, [sp, #16]
+    stp x25, x26, [sp, #32]
+    mov x23, x0
+    ldr x9, [x23, #TLS_IS_DTLS]
+    cbnz x9, .Lrccs_dtls
+    // TCP TLS: single record read expecting rtype == 0x14
+    add x1, sp, #64
+    mov x2, #64
+    bl tls_recv_record
+    cmp x0, #0
+    b.lt .Lrccs_ret
+    cmp x1, #0x15
+    b.eq .Lrccs_tcp_alert
+    cmp x0, #1
+    b.lt .Lrccs_dec
+    cmp x1, #0x14
+    b.ne .Lrccs_unexp
+    mov x0, #0
+    b .Lrccs_ret
+.Lrccs_tcp_alert:
+    cmp x0, #2
+    b.lo .Lrccs_err
+    ldrb w9, [sp, #65]
+    add x0, x9, #1000
+    neg x0, x0
+    b .Lrccs_ret
+.Lrccs_dec:
+    mov x0, #TLS_ERR_DECODE
+    b .Lrccs_ret
+.Lrccs_unexp:
+    mov x0, #TLS_ERR_UNEXPECTED
+    b .Lrccs_ret
+.Lrccs_dtls:
+    bl dtls_ensure_state
+    mov x24, x0             // st
+    cbz x24, .Lrccs_err
+    ldr x9, [x24, #16]
+    cbz x9, 1f
+    str xzr, [x24, #16]     // flight_dir = 0
+    str xzr, [x24, #24]     // flight_rx_started = 0
+1:  mov x25, #250           // cur_timeout_ms
+    mov x26, #0             // retry_cnt
+    str xzr, [sp, #48]      // bad_cnt
+.Lrccs_lp:
+    str x25, [x24, #40]     // poll_timeout_ms
+    mov x0, x23
+    mov x14, #TLS_RX_BUF
+    add x1, x23, x14
+    mov x2, #16384
+    bl tls_recv_record
+    cmn x0, #2
+    b.eq .Lrccs_timeout
+    cmp x0, #0
+    b.lt .Lrccs_err
+    cmp x1, #0x15
+    b.eq .Lrccs_dtls_alert
+    cmp x1, #0x14
+    b.ne 2f
+    cmp x0, #1
+    b.lt .Lrccs_bad
+    mov x9, #1
+    str x9, [x24, #24]      // flight_rx_started = 1
+    mov x0, #0
+    b .Lrccs_ret
+2:  cmp x1, #0x16
+    b.ne .Lrccs_bad
+    mov x2, x0
+    mov x0, x23
+    mov x14, #TLS_RX_BUF
+    add x1, x23, x14
+    bl dtls_reasm_feed
+    cmp x0, #2
+    b.ne .Lrccs_bad
+    ldr x9, [sp, #48]
+    add x9, x9, #1
+    str x9, [sp, #48]
+    cmp x9, #64
+    b.hs .Lrccs_err
+    mov x0, x23
+    bl dtls_retransmit_flight
+    cmp x0, #0
+    b.lt .Lrccs_err
+    b .Lrccs_lp
+.Lrccs_timeout:
+    add x26, x26, #1
+    cmp x26, #5
+    b.hs .Lrccs_err
+    lsl x25, x25, #1
+    mov x9, #4000
+    cmp x25, x9
+    csel x25, x9, x25, hi
+    mov x0, x23
+    bl dtls_retransmit_flight
+    cmp x0, #0
+    b.lt .Lrccs_err
+    b .Lrccs_lp
+.Lrccs_bad:
+    ldr x9, [sp, #48]
+    add x9, x9, #1
+    str x9, [sp, #48]
+    cmp x9, #64
+    b.lo .Lrccs_lp
+    b .Lrccs_err
+.Lrccs_dtls_alert:
+    cmp x0, #2
+    b.lo .Lrccs_err
+    mov x14, #TLS_RX_BUF
+    add x12, x23, x14
+    ldrb w9, [x12, #1]
+    add x0, x9, #1000
+    neg x0, x0
+    b .Lrccs_ret
+.Lrccs_err:
+    mov x0, #TLS_ERR_IO
+.Lrccs_ret:
+    ldp x25, x26, [sp, #32]
+    ldp x23, x24, [sp, #16]
+    ldp x29, x30, [sp], #144
+    ret
+
 // tls_recv_hs(x0=conn, x1=body_out, x2=max_len, x3=add_tr) -> x0=blen|<0, x1=hs_type
 // Handles coalesced handshake messages, large multi-record messages up to 64 KiB (#281),
-// and maps peer alerts to -(1000 + desc) (#557).
+// maps peer alerts to -(1000 + desc) (#557), and delegates DTLS to dtls_recv_hs (PR #922).
 tls_recv_hs:
-    stp x29, x30, [sp, #-96]!
+    ldr x9, [x0, #TLS_IS_DTLS]
+    cbz x9, 10f
+    b dtls_recv_hs
+10: stp x29, x30, [sp, #-96]!
     mov x29, sp
     stp x23, x24, [sp, #16]
     stp x25, x26, [sp, #32]
@@ -514,12 +1261,26 @@ tls_recv_hs:
 tls_send_ccs:
     stp x29, x30, [sp, #-32]!
     mov x29, sp
+    str x23, [sp, #24]
+    mov x23, x0
     mov w9, #1
     strb w9, [sp, #16]
+    ldr x9, [x23, #24]      // is_dtls? save CCS in flight!
+    cbz x9, 1f
+    mov x0, x23
+    mov x1, #0x14
+    ldr x2, [x23, #80]
+    ldr x3, [x23, #96]
+    and x3, x3, #1
+    add x4, sp, #16
+    mov x5, #1
+    bl dtls_flight_add
+1:  mov x0, x23
     mov x1, #0x14
     add x2, sp, #16
     mov x3, #1
     bl tls_send_record
+    ldr x23, [sp, #24]
     ldp x29, x30, [sp], #32
     ret
 
@@ -764,8 +1525,8 @@ tls13_save_app_secrets:
     ldp x29, x30, [sp], #48
     ret
 
-// tls13_key_update(x0=conn, x1=is_write) (#155)
-// RFC 8446 §7.2: application_traffic_secret_{N+1} = HKDF-Expand-Label(secret_N, "traffic upd", "", Hash.length)
+// tls13_key_update(x0=conn, x1=is_write) -> x0=0 ok, -1 err (#155)
+// RFC 8446 §7.2 / RFC 9147 §6.1: application_traffic_secret_{N+1} = HKDF-Expand-Label(secret_N, "traffic upd", "", Hash.length)
 tls13_key_update:
     stp x29, x30, [sp, #-112]!
     mov x29, sp
@@ -774,6 +1535,20 @@ tls13_key_update:
     // [sp+48..95]: next_sec(48B)
     mov x23, x0
     mov x24, x1             // is_write
+    // DTLS 1.3 (RFC 9147 §6.1): prevent 16-bit epoch wrap BEFORE mutating keys/secrets
+    ldr x9, [x23, #TLS_IS_DTLS]
+    cbz x9, .Lku_der
+    mov x10, #0xFFFF
+    cbz x24, .Lku_chk_re
+    ldr x9, [x23, #TLS_WRITE_EPOCH]
+    cmp x9, x10
+    b.hs .Lku_err
+    b .Lku_der
+.Lku_chk_re:
+    ldr x9, [x23, #TLS_READ_EPOCH]
+    cmp x9, x10
+    b.hs .Lku_err
+.Lku_der:
     ldr x0, [x23, #TLS_CIPHER]
     bl tls_is_sha384_cipher
     mov x25, x0             // is384
@@ -802,10 +1577,34 @@ tls13_key_update:
     ldr x1, [sp, #96]
     mov x2, x24
     bl tls13_set_one_dir
+    // DTLS 1.3: advance write/read epoch and reset per-epoch write seq on new write epoch
+    ldr x9, [x23, #TLS_IS_DTLS]
+    cbz x9, .Lku_scrub
+    cbz x24, .Lku_inc_re
+    ldr x9, [x23, #TLS_WRITE_EPOCH]
+    add x9, x9, #1
+    str x9, [x23, #TLS_WRITE_EPOCH]
+    add x14, x23, #TLS_HI_BASE
+    ldr x14, [x14, #(TLS_DTLS_ST - TLS_HI_BASE)]
+    cbz x14, .Lku_scrub
+    and x10, x9, #3
+    add x14, x14, #64       // &dtls_st->epoch_wseq[0]
+    str xzr, [x14, x10, lsl #3]
+    b .Lku_scrub
+.Lku_inc_re:
+    ldr x9, [x23, #TLS_READ_EPOCH]
+    add x9, x9, #1
+    str x9, [x23, #TLS_READ_EPOCH]
+.Lku_scrub:
     add x0, sp, #48
     mov w1, #0
     mov x2, #48
     bl pe_memset
+    mov x0, #0
+    b .Lku_ret
+.Lku_err:
+    mov x0, #-1
+.Lku_ret:
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
     ldp x29, x30, [sp], #112
@@ -2023,6 +2822,8 @@ tls_sign_server_msg:
 .Loid_bc_3:            .byte 0x55,0x1D,0x13
 .Loid_ku_3:            .byte 0x55,0x1D,0x0F
 .Loid_eku_3:           .byte 0x55,0x1D,0x25
+.Loid_eku_srv_8:       .byte 0x2B,0x06,0x01,0x05,0x05,0x07,0x03,0x01
+.Loid_eku_any_4:       .byte 0x55,0x1D,0x25,0x00
 .Loid_cn_3:            .byte 0x55,0x04,0x03
 .Lstr_proc_environ:    .asciz "/proc/self/environ"
 .Lstr_env_luma_ca:     .ascii "LUMA_TLS_CA_FILE="
@@ -2343,7 +3144,8 @@ tls_parse_asn1_time:
 //   +0 tbs_ptr, +8 tbs_len, +16 issuer_ptr, +24 issuer_len, +32 subj_ptr, +40 subj_len,
 //   +48 subj_val_ptr, +56 subj_val_end, +64 not_before, +72 not_after, +80 key_type,
 //   +88 sig_alg, +96 sig_ptr, +104 sig_len, +112 san_ptr, +120 san_end,
-//   +128 is_ca, +136 pathlen, +144 cert_der, +152 cert_len, +160 pub_key[72]
+//   +128 is_ca, +136 pathlen, +144 cert_der, +152 cert_len, +160 pub_key[72],
+//   +232 has_ku(1B), +233 ku_byte0(1B), +234 has_eku(1B), +235 has_server_auth(1B)
 tls_parse_x509:
     stp x29, x30, [sp, #-192]!
     mov x29, sp
@@ -2654,7 +3456,7 @@ tls_parse_x509:
     b.ne .Lpx_fail
     mov x23, x1                     // exts_cur
     add x24, x1, x2                 // exts_end
-    str xzr, [sp, #120]             // seen_flags = 0 (bit0=SAN, bit1=BC)
+    str xzr, [sp, #120]             // seen_flags = 0 (bit0=SAN, bit1=BC, bit2=KU, bit3=EKU)
 .Lpx_ext_lp:
     cmp x23, x24
     b.hs .Lpx_ok
@@ -2733,22 +3535,30 @@ tls_parse_x509:
     str x9, [sp, #120]
     ldr x0, [sp, #144]
     ldr x2, [sp, #152]
-    add x1, x0, x2
+    add x25, x0, x2                 // ext_val_end
+    mov x1, x25
     bl tls_der_tlv
     cmp x0, #0x30
     b.ne .Lpx_fail
+    cmp x3, x25
+    b.ne .Lpx_fail                  // exact outer SEQUENCE (no trailing bytes)
     add x26, x1, x2                 // bc_end
     cmp x1, x26
-    b.hs .Lpx_ext_lp
+    b.hs .Lpx_ext_lp                // empty SEQUENCE -> cA=FALSE
     mov x0, x1
     mov x1, x26
     bl tls_der_tlv
     cmp x0, #0x01
-    b.ne .Lpx_ext_lp
+    b.ne .Lpx_fail                  // first element MUST be BOOLEAN (0x01)
     cmp x2, #1
     b.ne .Lpx_fail
     ldrb w9, [x1, #0]
-    cbz w9, .Lpx_ext_lp
+    cbnz w9, 32f
+    cmp x3, x26
+    b.ne .Lpx_fail                  // cA=FALSE: reject any trailing bytes
+    b .Lpx_ext_lp
+32: cmp w9, #0xFF
+    b.ne .Lpx_fail                  // DER BOOLEAN must be 0x00 or 0xFF
     mov x9, #1
     str x9, [x28, #128]             // is_ca = 1
     cmp x3, x26
@@ -2757,7 +3567,9 @@ tls_parse_x509:
     mov x1, x26
     bl tls_der_tlv
     cmp x0, #0x02
-    b.ne .Lpx_ext_lp
+    b.ne .Lpx_fail                  // next element MUST be INTEGER (0x02)
+    cmp x3, x26
+    b.ne .Lpx_fail                  // no trailing bytes after pathLenConstraint
     cbz x2, .Lpx_fail
     cmp x2, #4
     b.hi .Lpx_fail
@@ -2775,18 +3587,96 @@ tls_parse_x509:
     b .Lpx_ext_lp
 
 .Lpx_chk_ku:
-    // KeyUsage (2.5.29.15) — recognized, allowed to be critical
+    // KeyUsage (2.5.29.15)
     mov x0, x27
     adr x1, .Loid_ku_3
     mov x2, #3
     bl pe_ct_memcmp
-    cbz x0, .Lpx_ext_lp
-    // ExtendedKeyUsage (2.5.29.37) — recognized, allowed to be critical
+    cbnz x0, .Lpx_chk_eku
+    ldr x9, [sp, #120]
+    tbnz x9, #2, .Lpx_fail          // reject duplicate KeyUsage
+    orr x9, x9, #4
+    str x9, [sp, #120]
+    ldr x0, [sp, #144]
+    ldr x2, [sp, #152]
+    add x25, x0, x2                 // ext_val_end
+    mov x1, x25
+    bl tls_der_tlv
+    cmp x0, #0x03
+    b.ne .Lpx_fail                  // MUST be BIT STRING (0x03)
+    cmp x3, x25
+    b.ne .Lpx_fail                  // exact single TLV (no trailing bytes)
+    cmp x2, #2
+    b.lo .Lpx_fail                  // need unused_bits + >=1 content byte
+    ldrb w9, [x1, #0]               // unused_bits
+    cmp w9, #7
+    b.hi .Lpx_fail
+    ldrb w10, [x1, #1]              // ku_byte0 = val[1]
+    cmp x2, #2
+    b.ne 35f
+    mov w11, #0xFF
+    lsl w11, w11, w9
+    and w10, w10, w11               // mask unused trailing bits when val_len == 2
+35: mov w9, #1
+    strb w9, [x28, #232]            // has_ku = 1
+    strb w10, [x28, #233]           // ku_byte0
+    b .Lpx_ext_lp
+
+.Lpx_chk_eku:
+    // ExtendedKeyUsage (2.5.29.37)
     mov x0, x27
     adr x1, .Loid_eku_3
     mov x2, #3
     bl pe_ct_memcmp
-    cbz x0, .Lpx_ext_lp
+    cbnz x0, .Lpx_ext_unknown
+    ldr x9, [sp, #120]
+    tbnz x9, #3, .Lpx_fail          // reject duplicate ExtendedKeyUsage
+    orr x9, x9, #8
+    str x9, [sp, #120]
+    ldr x0, [sp, #144]
+    ldr x2, [sp, #152]
+    add x25, x0, x2                 // ext_val_end
+    mov x1, x25
+    bl tls_der_tlv
+    cmp x0, #0x30
+    b.ne .Lpx_fail                  // MUST be SEQUENCE (0x30)
+    cmp x3, x25
+    b.ne .Lpx_fail                  // exact single TLV (no trailing bytes)
+    cbz x2, .Lpx_fail               // MUST be non-empty
+    mov w9, #1
+    strb w9, [x28, #234]            // has_eku = 1
+    mov x25, x1                     // eku_cur
+    add x26, x1, x2                 // eku_end
+.Lpx_eku_lp:
+    cmp x25, x26
+    b.hs .Lpx_ext_lp
+    mov x0, x25
+    mov x1, x26
+    bl tls_der_tlv
+    cmp x0, #0x06
+    b.ne .Lpx_fail                  // every element MUST be OID (0x06)
+    cbz x2, .Lpx_fail
+    mov x25, x3                     // advance eku_cur
+    cmp x2, #8
+    b.ne 36f
+    mov x0, x1
+    adr x1, .Loid_eku_srv_8
+    mov x2, #8
+    bl pe_ct_memcmp
+    cbnz x0, .Lpx_eku_lp
+    mov w9, #1
+    strb w9, [x28, #235]            // has_server_auth = 1
+    b .Lpx_eku_lp
+36: cmp x2, #4
+    b.ne .Lpx_eku_lp
+    mov x0, x1
+    adr x1, .Loid_eku_any_4
+    mov x2, #4
+    bl pe_ct_memcmp
+    cbnz x0, .Lpx_eku_lp
+    mov w9, #1
+    strb w9, [x28, #235]            // has_server_auth = 1
+    b .Lpx_eku_lp
 
 .Lpx_ext_unknown:
     // Unrecognized extension: reject if critical == TRUE
@@ -2965,7 +3855,11 @@ tls_verify_cert_sig:
     ldr x9, [x24, #128]             // issuer.is_ca
     cmp x9, #1
     b.ne 8f
-    ldr x2, [x23, #24]              // child.issuer_len
+    ldrb w9, [x24, #232]            // issuer.has_ku
+    cbz w9, 0f
+    ldrb w9, [x24, #233]            // issuer.ku_byte0
+    tbz w9, #2, 8f                  // require keyCertSign (bit 5 MSB-first = 0x04)
+0:  ldr x2, [x23, #24]              // child.issuer_len
     cbz x2, 8f
     ldr x9, [x24, #40]              // issuer.subj_len
     cmp x2, x9
@@ -3445,6 +4339,11 @@ tls_verify_cert_chain:
     b.eq .Lvcc_expired
     cmp x0, #0
     b.lt .Lvcc_bad_cert
+    ldrb w9, [sp, #(192 + 234)]     // leaf.has_eku
+    cbz w9, .Lvcc_eku_ok
+    ldrb w9, [sp, #(192 + 235)]     // leaf.has_server_auth
+    cbz w9, .Lvcc_bad_cert
+.Lvcc_eku_ok:
     ldr x9, [sp, #(192 + 80)]       // leaf key_type
     cmp x9, #1
     b.eq 1f
@@ -4081,13 +4980,13 @@ tls_handshake_client:
     ldr x11, [sp], #16
     add x25, x25, x11
 
-138: // Ext 0x000A (groups, 10B) + 0x000D (sigalgs, 10B) + 0x000B (ecpf, 6B)
-    // + 0x0017 (extended_master_secret, 4B #683) + 0xFF01 (renegotiation_info, 5B #153) = 35B
+138: // Ext 0x000A (groups: X25519 only, 8B, 07a66ff0) + 0x000D (sigalgs: Ed25519/ECDSA-P256, 10B)
+    // + 0x000B (ecpf, 6B) + 0x0017 (extended_master_secret, 4B #683) + 0xFF01 (renegotiation_info, 5B #153) = 33B
     adr x1, .Lext_common
     add x0, x24, x25
-    mov x2, #35
+    mov x2, #33
     bl pe_memcpy
-    add x25, x25, #35
+    add x25, x25, #33
 
     // Ext 0x002B: supported_versions (#152 — emit ALL allowed versions in [min_ver..max_ver]!)
     ldr x9, [x23, #TLS_MAX_VER]
@@ -4231,6 +5130,10 @@ tls_handshake_client:
     b.ne .Lhc_got_sh
     cmp x0, #3
     b.lo .Lhc_err_dec
+    ldr x9, [x23, #TLS_DTLS_MSG_SEQ] // cap HVR retries (PR #922)
+    cmp x9, #4
+    b.hs .Lhc_err_dec
+    // Extract cookie from HVR: [0..1]=ver, [2]=cookie_len, [3..]=cookie
     ldrb w11, [x24, #2]
     cmp w11, #32
     b.hi .Lhc_err_dec
@@ -4676,10 +5579,12 @@ tls_handshake_client:
     bl tls13_set_keys
     ldr x9, [x23, #TLS_IS_DTLS]
     cbz x9, 32f
-    mov x9, #3
+    mov x9, #3              // DTLS 1.3 app epoch = 3
     str x9, [x23, #TLS_WRITE_EPOCH]
     str x9, [x23, #TLS_READ_EPOCH]
-32: mov x0, #0
+32: mov x0, x23
+    bl dtls_handshake_done
+    mov x0, #0
     b .Lhc_ret
 
 .Lhc_legacy:
@@ -4882,18 +5787,11 @@ tls_handshake_client:
     bl tls_send_hs
     cmp x0, #0
     b.lt .Lhc_err_code
-405: mov x0, x23
-    mov x1, x24
-    mov x2, #64
-    bl tls_recv_record
+    // Wait for server ChangeCipherSpec (0x14)
+    mov x0, x23
+    bl tls_recv_ccs
     cmp x0, #0
     b.lt .Lhc_err_code
-    cmp x1, #0x15
-    b.eq .Lhc_leg_alert
-    cmp x0, #1
-    b.lt .Lhc_err_dec
-    cmp x1, #0x14
-    b.ne .Lhc_err_unexp
     ldr x9, [x23, #TLS_ENC_ACTIVE]
     orr x9, x9, #2
     str x9, [x23, #TLS_ENC_ACTIVE]
@@ -4923,6 +5821,8 @@ tls_handshake_client:
     mov x2, x27
     bl pe_ct_memcmp
     cbnz x0, .Lhc_err_mac
+    mov x0, x23
+    bl dtls_handshake_done
     mov x0, #0
     b .Lhc_ret
 
@@ -4995,8 +5895,8 @@ tls_handshake_client:
 .Lcs_tls12:
     .byte 0xC0,0x2B, 0xC0,0x2C, 0xC0,0x2F, 0xC0,0x30
 .Lext_common:
-    // 0x000A supported_groups (10B): X25519, P-256
-    .byte 0x00,0x0A, 0x00,0x06, 0x00,0x04, 0x00,0x1D, 0x00,0x17
+    // 0x000A supported_groups (8B, 07a66ff0): X25519 only
+    .byte 0x00,0x0A, 0x00,0x04, 0x00,0x02, 0x00,0x1D
     // 0x000D signature_algorithms (10B): Ed25519, ECDSA-P256-SHA256
     .byte 0x00,0x0D, 0x00,0x06, 0x00,0x04, 0x08,0x07, 0x04,0x03
     // 0x000B ec_point_formats (6B): uncompressed
@@ -5845,7 +6745,9 @@ tls_handshake_server:
     mov x9, #3
     str x9, [x23, #TLS_WRITE_EPOCH]
     str x9, [x23, #TLS_READ_EPOCH]
-34: mov x0, #0
+34: mov x0, x23
+    bl dtls_handshake_done
+    mov x0, #0
     b .Lhs_ret
 
     // --- SERVER TLS 1.2 / DTLS 1.2 / TLS 1.1 / TLS 1.0 / DTLS 1.0 / SSL 3.0 ---
@@ -6046,17 +6948,9 @@ tls_handshake_server:
 
     // 6. Wait for client ChangeCipherSpec (0x14)
     mov x0, x23
-    mov x1, x24
-    mov x2, #64
-    bl tls_recv_record
+    bl tls_recv_ccs
     cmp x0, #0
     b.lt .Lhs_err_code
-    cmp x1, #0x15
-    b.eq .Lhs_leg_alert
-    cmp x0, #1
-    b.lt .Lhs_err_dec
-    cmp x1, #0x14
-    b.ne .Lhs_err_unexp
     ldr x9, [x23, #TLS_ENC_ACTIVE]
     orr x9, x9, #2
     str x9, [x23, #TLS_ENC_ACTIVE]
@@ -6112,6 +7006,8 @@ tls_handshake_server:
     bl tls_send_hs
     cmp x0, #0
     b.lt .Lhs_err_code
+    mov x0, x23
+    bl dtls_handshake_done
     mov x0, #0
     b .Lhs_ret
 
@@ -6297,12 +7193,55 @@ tls_app_recv:
 21: mov x26, #0
     cmp x1, #0x15           // Alert
     b.eq 7f
-    cmp x1, #0x16           // Post-handshake (TLS 1.3 KeyUpdate / NewSessionTicket, #155)
+    cmp x1, #0x16           // Post-handshake (TLS 1.3 KeyUpdate/NST #155) or DTLS peer final-flight rtx (PR #922)
+    b.ne 215f
+    ldr x9, [x23, #TLS_IS_DTLS]
+    cbz x9, .Lar_post_hs
+    add x14, x23, #TLS_HI_BASE
+    ldr x9, [x14, #(TLS_DTLS_ST - TLS_HI_BASE)]
+    cbz x9, .Lar_post_hs
+    ldr x10, [x9, #24]      // flight_rx_started
+    cbnz x10, .Lar_post_hs
+    ldr x10, [x9, #8]       // flight_cnt
+    cbz x10, .Lar_post_hs
+    ldr x10, [x9, #48]      // fin_rtx_cnt
+    cmp x10, #8
+    b.hs .Lar_dtls_hs_chk
+    mov x27, x0             // save rlen
+    mov x2, x0
+    mov x0, x23
+    mov x14, #TLS_RX_BUF
+    add x1, x23, x14
+    bl dtls_reasm_feed
+    cmp x0, #2
+    b.ne .Lar_dtls_hs_rest
+    add x14, x23, #TLS_HI_BASE
+    ldr x9, [x14, #(TLS_DTLS_ST - TLS_HI_BASE)]
+    ldr x10, [x9, #48]
+    add x10, x10, #1
+    str x10, [x9, #48]
+    mov x0, x23
+    bl dtls_retransmit_flight
+    b 2b
+.Lar_dtls_hs_rest:
+    mov x0, x27
+.Lar_dtls_hs_chk:
+    ldr x9, [x23, #TLS_NEG_VER]
+    mov x10, #0xFEFC
+    cmp x9, x10
     b.eq .Lar_post_hs
-    cmp x1, #0x17           // Application Data
+    b 2b
+215: cmp x1, #0x17          // Application Data
     b.ne .Lar_unexp
     cbz x0, 2b
-    str x0, [x23, #TLS_RX_LEN]
+    ldr x9, [x23, #TLS_IS_DTLS]
+    cbz x9, 22f
+    add x14, x23, #TLS_HI_BASE
+    ldr x9, [x14, #(TLS_DTLS_ST - TLS_HI_BASE)]
+    cbz x9, 22f
+    mov x10, #1
+    str x10, [x9, #24]      // peer confirmed handshake complete!
+22: str x0, [x23, #TLS_RX_LEN]
     str xzr, [x23, #TLS_RX_POS]
     b 1b
 
@@ -6353,6 +7292,8 @@ tls_app_recv:
     mov x1, #0              // is_write = 0 (read key)
     bl tls13_key_update
     ldp x9, x13, [sp], #16
+    cmp x0, #0
+    b.lt 9f
     cbz w13, 35f
     // Peer requested update_requested(1): send KeyUpdate(0) with OLD write key, then update write key!
     str x9, [sp, #-16]!
@@ -6366,6 +7307,8 @@ tls_app_recv:
     bl tls_send_hs
     add sp, sp, #16
     ldr x9, [sp], #16
+    cmn x0, #11             // TLS_ERR_AGAIN (-11): record already encrypted with old key & queued in TX buf!
+    b.eq 34f
     cmp x0, #0
     b.lt 9f
     str x9, [sp, #-16]!
@@ -6373,6 +7316,16 @@ tls_app_recv:
     mov x1, #1              // is_write = 1 (write key)
     bl tls13_key_update
     ldr x9, [sp], #16
+    cmp x0, #0
+    b.lt 9f
+    b 35f
+34: mov x0, x23
+    mov x1, #1              // is_write = 1 (write key)
+    bl tls13_key_update
+    cmp x0, #0
+    b.lt 9f
+    mov x0, #TLS_ERR_AGAIN
+    b 9f
 35: mov x28, x9
     b 31b
 
@@ -6577,15 +7530,13 @@ tls_app_recv:
 // Op 36: tls.accept(srv) -> conn_handle
 .Lpe_op_tls_accept:
     ldr x0, [x19, #0]
+    mov x1, #0x544D
     bl tls_get_obj
     cbz x0, .Lpe_ret_neg1
-    ldr x9, [x0, #TLS_MAGIC]
-    mov x10, #0x544D
-    cmp x9, x10
-    b.ne .Lpe_ret_neg1
     ldr x9, [x0, #TLS_IS_DTLS]
     cbnz x9, .Lpe_ret_neg1
-    mov x23, x0
+    mov x23, x0             // srv
+    // TCP accept(srv->fd, NULL, NULL)
     ldr x0, [x23, #TLS_FD]
     mov x1, #0
     mov x2, #0
@@ -6626,15 +7577,12 @@ tls_app_recv:
 // Op 45: tls.dtlsAccept(srv) -> conn_handle
 .Lpe_op_dtls_accept:
     ldr x0, [x19, #0]
+    mov x1, #0x544D
     bl tls_get_obj
     cbz x0, .Lpe_ret_neg1
-    ldr x9, [x0, #TLS_MAGIC]
-    mov x10, #0x544D
-    cmp x9, x10
-    b.ne .Lpe_ret_neg1
     ldr x9, [x0, #TLS_IS_DTLS]
     cbz x9, .Lpe_ret_neg1
-    mov x23, x0
+    mov x23, x0             // srv
     mov x0, #0x544C
     bl tls_alloc_obj
     cmp x0, #0
@@ -6715,6 +7663,7 @@ tls_app_recv:
 // Op 37: tls.send(conn, data: str) -> nsent
 .Lpe_op_tls_send:
     ldr x0, [x19, #0]
+    mov x1, #0x544C
     bl tls_get_obj
     cbz x0, .Lpe_ret_neg1
     ldr x9, [x0, #TLS_MAGIC]
@@ -6734,6 +7683,7 @@ tls_app_recv:
 // Op 38: tls.sendBytes(conn, buf: u8[], len: i64) -> nsent
 .Lpe_op_tls_send_bytes:
     ldr x0, [x19, #0]
+    mov x1, #0x544C
     bl tls_get_obj
     cbz x0, .Lpe_ret_neg1
     ldr x9, [x0, #TLS_MAGIC]
@@ -6755,6 +7705,7 @@ tls_app_recv:
 // Op 39: tls.recv(conn, maxLen: i64) -> str
 .Lpe_op_tls_recv:
     ldr x0, [x19, #0]
+    mov x1, #0x544C
     bl tls_get_obj
     cbz x0, .Lpe_tls_empty_str
     ldr x9, [x0, #TLS_MAGIC]
@@ -6789,6 +7740,7 @@ tls_app_recv:
 // Op 40: tls.recvBytes(conn, buf: u8[]) -> nread | 0 | TLS_ERR_AGAIN(-11) | <0
 .Lpe_op_tls_recv_bytes:
     ldr x0, [x19, #0]
+    mov x1, #0x544C
     bl tls_get_obj
     cbz x0, .Lpe_ret_neg1
     ldr x9, [x0, #TLS_MAGIC]
@@ -6803,6 +7755,7 @@ tls_app_recv:
 // Op 41: tls.protocolVersion(conn) -> version (0x0002..0x0304 / 0xFEFF..0xFEFC)
 .Lpe_op_tls_version:
     ldr x0, [x19, #0]
+    mov x1, #0x544C
     bl tls_get_obj
     cbz x0, .Lpe_ret_neg1
     ldr x9, [x0, #TLS_MAGIC]
@@ -6816,6 +7769,7 @@ tls_app_recv:
 .Lpe_op_tls_close:
     ldr x24, [x19, #0]
     mov x0, x24
+    mov x1, #0
     bl tls_get_obj
     cbz x0, .Lpe_ret_neg1
     mov x23, x0

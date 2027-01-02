@@ -90,6 +90,7 @@
     test r13, r13; jz .Lrf_close
     mov rdi, rbx; mov rsi, r12; mov rdx, r13
     rf_call write
+    cmp eax, -4; je .Lrf_write
     test eax, eax; jle .Lrf_abort
     add r12, rax
     sub r13, rax

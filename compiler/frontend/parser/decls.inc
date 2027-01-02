@@ -679,18 +679,20 @@ parse_struct:
     push r13
     push r14
     push r15
-    sub rsp, 40
+    sub rsp, 56
     # [rsp+0]  = struct_id
     # [rsp+8]  = flags (packed bit)
     # [rsp+16] = cur_byte_offset
     # [rsp+24] = max_align
     # [rsp+32] = fcount
+    # [rsp+40] = size_overflowed (0 or 1)
 
     mov eax, edi
     mov qword ptr [rsp + 8], rax
     mov qword ptr [rsp + 16], 0
     mov qword ptr [rsp + 24], 1
     mov qword ptr [rsp + 32], 0
+    mov qword ptr [rsp + 40], 0
 
     mov edi, TOK_STRUCT
     lea rsi, [rip + .Lerr_exp_struct]
@@ -772,6 +774,7 @@ parse_struct:
     mov dword ptr [r15 + STRUCT_OFF_SIZE], 0
     mov rax, qword ptr [rip + p_mod]
     shl eax, 16
+    or eax, 256
     mov dword ptr [r15 + STRUCT_OFF_FLAGS], eax
     xor eax, eax
     test qword ptr [rip + p_method_flags], FLAG_EXPORT
@@ -851,6 +854,10 @@ parse_struct:
     mov edx, dword ptr [rcx + rax + STRUCT_OFF_FLAGS]
     shr edx, 8
     and edx, 0xFF           # inner alignment
+    test edx, edx
+    jnz .Lpst_align_ok
+    mov edx, 1
+.Lpst_align_ok:
     mov ecx, dword ptr [rcx + rax + STRUCT_OFF_SIZE]
     jmp .Lpst_size_ok
 .Lpst_f_enum:
@@ -889,6 +896,21 @@ parse_struct:
     and rax, r8
     mov rbx, rax            # field byte offset
     add rax, rcx
+    cmp rax, STRUCT_SIZE_MAX
+    jbe .Lpst_off_ok
+    cmp qword ptr [rsp + 40], 0
+    jne .Lpst_off_cap
+    mov qword ptr [rsp + 40], 1
+    mov rdi, r12
+    lea rsi, [rip + .Lerr_p_code]
+    lea rdx, [rip + .Lerr_struct_size]
+    lea rcx, [rip + .Lerr_struct_size_cause]
+    lea r8, [rip + .Lerr_struct_size_help]
+    call diag_report
+.Lpst_off_cap:
+    xor ebx, ebx
+    mov rax, qword ptr [rsp + 16]
+.Lpst_off_ok:
     mov qword ptr [rsp + 16], rax
 
     # Check duplicate field name
@@ -961,7 +983,22 @@ parse_struct:
     add rax, r8
     not r8
     and rax, r8
-61: mov dword ptr [r15 + STRUCT_OFF_SIZE], eax
+61: cmp qword ptr [rsp + 40], 0
+    jne .Lpst_msz_zero
+    cmp rax, STRUCT_SIZE_MAX
+    jbe .Lpst_msz_set
+    mov qword ptr [rsp + 40], 1
+    mov edi, dword ptr [r15 + STRUCT_OFF_DEF_TOK]
+    lea rsi, [rip + .Lerr_p_code]
+    lea rdx, [rip + .Lerr_struct_size]
+    lea rcx, [rip + .Lerr_struct_size_cause]
+    lea r8, [rip + .Lerr_struct_size_help]
+    call diag_report
+    mov rdx, qword ptr [rsp + 24]
+.Lpst_msz_zero:
+    xor eax, eax
+.Lpst_msz_set:
+    mov dword ptr [r15 + STRUCT_OFF_SIZE], eax
     mov ecx, dword ptr [rsp + 8]
     mov eax, edx
     shl eax, 8
@@ -1031,7 +1068,22 @@ parse_struct:
     add rax, r8
     not r8
     and rax, r8
-6:  mov dword ptr [r15 + STRUCT_OFF_SIZE], eax
+6:  cmp qword ptr [rsp + 40], 0
+    jne .Lpst_csz_zero
+    cmp rax, STRUCT_SIZE_MAX
+    jbe .Lpst_csz_set
+    mov qword ptr [rsp + 40], 1
+    mov edi, dword ptr [r15 + STRUCT_OFF_DEF_TOK]
+    lea rsi, [rip + .Lerr_p_code]
+    lea rdx, [rip + .Lerr_struct_size]
+    lea rcx, [rip + .Lerr_struct_size_cause]
+    lea r8, [rip + .Lerr_struct_size_help]
+    call diag_report
+    mov rdx, qword ptr [rsp + 24]
+.Lpst_csz_zero:
+    xor eax, eax
+.Lpst_csz_set:
+    mov dword ptr [r15 + STRUCT_OFF_SIZE], eax
     mov ecx, dword ptr [rsp + 8]            # packed bit
     mov eax, edx                            # max_align
     shl eax, 8
@@ -1086,7 +1138,7 @@ parse_struct:
 .Lpst_err:
     mov eax, -1
 .Lpst_ret:
-    add rsp, 40
+    add rsp, 56
     pop r15
     pop r14
     pop r13
@@ -1240,13 +1292,16 @@ parser_make_mangled_tok:
     mov r10d, dword ptr [rcx + TOK_OFF_LINE]
     mov r11d, dword ptr [rcx + TOK_OFF_COL]
     mov rax, qword ptr [rip + g_tok_count]
-    inc qword ptr [rip + g_tok_count]
+    mov rcx, rax
+    inc rcx
+    cmp rcx, TOK_MAX
+    ja .Lpmmt_full
+    mov qword ptr [rip + g_tok_count], rcx
     # Keep current module's [TOK0, TOK1) range covering synthetic method tokens
     mov rdx, qword ptr [rip + p_mod]
     shl rdx, MOD_SHIFT
-    lea rcx, [rip + g_mod_tab]
-    mov rsi, qword ptr [rip + g_tok_count]
-    mov dword ptr [rcx + rdx + MOD_OFF_TOK1], esi
+    lea rsi, [rip + g_mod_tab]
+    mov dword ptr [rsi + rdx + MOD_OFF_TOK1], ecx
     mov rdx, rax
     shl rdx, TOK_SHIFT
     add rdx, qword ptr [rip + g_toks]
@@ -1262,6 +1317,8 @@ parser_make_mangled_tok:
     pop r12
     pop rbx
     ret
+.Lpmmt_full:
+    call fatal_too_large
 
 # parse_trait() -> eax (0 ok, -1 on error): `trait Name { function m(self, ...): R; ... }`
 parse_trait:

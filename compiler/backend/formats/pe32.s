@@ -223,6 +223,8 @@ pe32_win32_emit:
     # Total file size = 0x200 + text_raw + 0x200 (.data) + 0x600 (.idata) + reloc_raw
     lea rax, [r15 + PE32_HDR_SIZE + PE32_DATA_RAW_SIZE + PE32_IDATA_RAW_SIZE]
     add rax, rcx
+    cmp rax, OUT_BUF_CAP
+    ja .Lpe32_out_full
     mov qword ptr [rip + g_out_len], rax
 
     mov rdi, r12
@@ -429,6 +431,9 @@ pe32_win32_emit:
     pop rbx
     leave
     ret
+
+.Lpe32_out_full:
+    call fatal_out_too_large
 
 SEC_RODATA
 .Lp32_k32_dll:  .asciz "kernel32.dll"

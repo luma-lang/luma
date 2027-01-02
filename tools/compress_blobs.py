@@ -202,15 +202,23 @@ def _gnu_binutils_available() -> bool:
 
 
 def build_arm_prod() -> bytes:
-    """Rebuild the standalone ARM64 production runtime for the self-hosted compiler."""
+    """Rebuild the standalone ARM64 production runtime for both emitters."""
+    sys.path.insert(0, str(ROOT / "tools"))
     from asm_to_blob import extract_elf64_text
 
     src = ROOT / "compiler/backend/arm64/prod_ext/entry.s"
     with tempfile.TemporaryDirectory() as tmp:
         obj = Path(tmp) / "prod.o"
-        subprocess.run(["clang", "-target", "aarch64-unknown-linux-gnu",
-                        "-march=armv8.2-a+crypto+crc+sha3", "-c", "-o", obj, src],
-                       cwd=ROOT, check=True)
+        if shutil.which("clang"):
+            cmd = ["clang", "-target", "aarch64-unknown-linux-gnu",
+                   "-x", "assembler", "-c", "-I", str(ROOT),
+                   "-march=armv8.2-a+crypto+crc+sha3", str(src), "-o", str(obj)]
+        elif shutil.which("aarch64-linux-gnu-as"):
+            cmd = ["aarch64-linux-gnu-as", "-I", str(ROOT),
+                   "-march=armv8.2-a+crypto+crc+sha3", str(src), "-o", str(obj)]
+        else:
+            raise SystemExit("clang or aarch64-linux-gnu-as is required")
+        subprocess.run(cmd, cwd=ROOT, check=True)
         raw = extract_elf64_text(str(obj))
     lines = [f"# Generated from pure ARM64 assembly entry.s ({len(raw)} bytes, 0 relocations)"]
     for off in range(0, len(raw), 32):
@@ -254,8 +262,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--x86-prod", action="store_true",
                         help="rebuild the x86-64 production runtime using Clang or GNU binutils")
-    parser.add_argument("--arm-prod", action="store_true",
-                        help="rebuild the ARM64 production runtime using Clang")
+    parser.add_argument("--arm-prod", "--arm64-prod", dest="arm_prod", action="store_true",
+                        help="rebuild the ARM64 production runtime using Clang or GNU binutils")
     args = parser.parse_args()
     selected = {}
     if args.x86_prod:

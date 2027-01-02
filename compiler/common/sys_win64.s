@@ -652,6 +652,38 @@ sys_mmap_anon:
 9:  mov rax, -1
 1:  leave; ret
 
+# sys_mprotect_none(rdi=addr, rsi=len) -> rax
+.global sys_mprotect_none
+sys_mprotect_none:
+    push rbp; mov rbp, rsp
+    sub rsp, 64; and rsp, -16
+    # Exclude guard tail from lazy VEH commit table so touching it faults (#99)
+    xor r10d, r10d
+    mov r11, qword ptr [rip + w64_res_cnt]
+    lea r8, [rip + w64_res_tab]
+    xor r9d, r9d
+2:  cmp r9, r11; jae 4f
+    mov rax, qword ptr [r8 + r9 * 8]        # base
+    mov rdx, qword ptr [r8 + r9 * 8 + 8]    # end
+    cmp rdi, rax; jb 3f
+    cmp rdi, rdx; jae 3f
+    lea rax, [rdi + rsi]
+    cmp rax, rdx; jb 3f
+    mov qword ptr [r8 + r9 * 8 + 8], rdi
+    mov r10d, 1
+    jmp 4f
+3:  add r9, 2; jmp 2b
+4:  mov qword ptr [rbp - 16], r10
+    mov rcx, rdi                            # lpAddress
+    mov rdx, rsi                            # dwSize
+    mov r8d, 1                              # PAGE_NOACCESS
+    lea r9, [rbp - 8]                       # lpflOldProtect
+    call VirtualProtect
+    test eax, eax; jnz 1f
+    cmp qword ptr [rbp - 16], 0; jnz 1f
+    mov rax, -1; leave; ret
+1:  xor eax, eax; leave; ret
+
 # sys_release_mem(rdi=ptr, rsi=len) -> decommits pages while keeping reservation (#99)
 .global sys_release_mem
 sys_release_mem:

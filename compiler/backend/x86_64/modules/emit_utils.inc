@@ -4,6 +4,8 @@
 .global emit_u8
 emit_u8:
     mov rax, qword ptr [rip + g_code_len]
+    cmp rax, CODE_BUF_CAP
+    jae .Lx64_code_full
     mov rcx, qword ptr [rip + g_code_buf]
     mov byte ptr [rcx + rax], dil
     inc rax
@@ -12,6 +14,8 @@ emit_u8:
 
 emit_u16:
     mov rax, qword ptr [rip + g_code_len]
+    cmp rax, CODE_BUF_CAP - 2
+    ja .Lx64_code_full
     mov rcx, qword ptr [rip + g_code_buf]
     mov word ptr [rcx + rax], di
     add rax, 2
@@ -21,6 +25,8 @@ emit_u16:
 # The fourth byte is written too; the next instruction replaces it.
 emit_u24:
     mov rax, qword ptr [rip + g_code_len]
+    cmp rax, CODE_BUF_CAP - 4
+    ja .Lx64_code_full
     mov rcx, qword ptr [rip + g_code_buf]
     mov dword ptr [rcx + rax], edi
     add rax, 3
@@ -29,6 +35,8 @@ emit_u24:
 
 emit_u32:
     mov rax, qword ptr [rip + g_code_len]
+    cmp rax, CODE_BUF_CAP - 4
+    ja .Lx64_code_full
     mov rcx, qword ptr [rip + g_code_buf]
     mov dword ptr [rcx + rax], edi
     add rax, 4
@@ -37,6 +45,8 @@ emit_u32:
 
 emit_u64:
     mov rax, qword ptr [rip + g_code_len]
+    cmp rax, CODE_BUF_CAP - 8
+    ja .Lx64_code_full
     mov rcx, qword ptr [rip + g_code_buf]
     mov qword ptr [rcx + rax], rdi
     add rax, 8
@@ -48,6 +58,10 @@ emit_bytes:
     push rbx
     mov rbx, rsi
     mov rcx, qword ptr [rip + g_code_len]
+    mov rdx, CODE_BUF_CAP
+    sub rdx, rcx
+    cmp rbx, rdx
+    ja .Lx64_code_full
     mov rax, qword ptr [rip + g_code_buf]
     lea rdx, [rax + rcx]
     mov rsi, rdi
@@ -57,6 +71,9 @@ emit_bytes:
     add qword ptr [rip + g_code_len], rbx
     pop rbx
     ret
+
+.Lx64_code_full:
+    call fatal_code_too_large
 
 .equ X64_RO_HT_CAP,         4096
 .equ X64_RO_HT_MASK,        4095
@@ -155,6 +172,10 @@ add_rodata_cstr:
 
 .Lxro_miss:
     mov rbx, qword ptr [rip + g_rodata_len]
+    mov rcx, RODATA_BUF_CAP
+    sub rcx, rbx
+    cmp r12, rcx
+    jae .Lx64_rodata_full
     mov rax, qword ptr [rip + g_rodata_buf]
     lea rdi, [rax + rbx]
     mov rsi, r13
@@ -235,6 +256,10 @@ add_rodata_fn_name:
     call x64_ro_ht_reset
 .Lxrf_dwrite:
     mov r8, qword ptr [rip + g_rodata_len]
+    mov rcx, RODATA_BUF_CAP
+    sub rcx, r8
+    cmp r12, rcx
+    jae .Lx64_rodata_full
     mov r9, qword ptr [rip + g_rodata_buf]
     lea r10, [r9 + r8]
     xor ecx, ecx
@@ -257,6 +282,9 @@ add_rodata_fn_name:
     pop r12
     pop rbx
     ret
+
+.Lx64_rodata_full:
+    call fatal_rodata_too_large
 
 emit_call_helper:
     mov eax, edi
@@ -1368,6 +1396,8 @@ cg_emit_skip_trap_px:
     mov r13, rdx
     mov r14, qword ptr [rip + g_code_len]
     sub r14, r13                            # prefix length (< 16)
+    cmp r13, CODE_BUF_CAP - 16
+    ja .Lx64_code_full
     mov rsi, qword ptr [rip + g_code_buf]
     add rsi, r13
     lea rdi, [rip + cg_px_buf]

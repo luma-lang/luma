@@ -14,7 +14,9 @@
 .equ FBSD_SYS_CHMOD,        15
 .equ FBSD_SYS_GETPID,       20
 .equ FBSD_SYS_KILL,         37
+.equ FBSD_SYS_READLINK,     58
 .equ FBSD_SYS_EXECVE,       59
+.equ FBSD_SYS_MPROTECT,     74
 .equ FBSD_SYS_MADVISE,      75
 .equ FBSD_SYS_RENAME,       128
 .equ FBSD_SYS_MKDIR,        136
@@ -57,6 +59,37 @@ sys_is_runnable_target:
     cmp rdi, TARGET_FREEBSD_X64
     sete al
     ret
+
+# sys_is_dir(rdi=path) -> eax (1 if path is an existing directory, else 0)
+.global sys_is_dir
+sys_is_dir:
+    sub rsp, 232
+    mov rsi, rdi                        # path
+    mov edi, FBSD_AT_FDCWD
+    mov rdx, rsp                        # &sb
+    xor r10d, r10d                      # flag = 0 (follow symlinks)
+    mov eax, FBSD_SYS_FSTATAT
+    syscall
+    jc 1f
+    movzx eax, word ptr [rsp + 24]      # st_mode (uint16_t at +24)
+    and eax, 0xF000
+    cmp eax, 0x4000                     # S_IFDIR
+    sete al
+    movzx eax, al
+    add rsp, 232
+    ret
+1:  xor eax, eax
+    add rsp, 232
+    ret
+
+# sys_readlink(rdi=path, rsi=buf, rdx=len) -> rax (bytes read or -errno)
+.global sys_readlink
+sys_readlink:
+    mov eax, FBSD_SYS_READLINK
+    syscall
+    jnc 1f
+    neg rax
+1:  ret
 
 # sys_stat_dev_ino(rdi=path, rsi=out_16B) -> rax (file size or negative error)
 # Writes 64-bit st_dev at [rsi+0] and 64-bit st_ino at [rsi+8].
@@ -182,6 +215,16 @@ sys_mmap_anon:
     mov r8, -1
     xor r9d, r9d
     mov eax, FBSD_SYS_MMAP
+    syscall
+    jnc 1f
+    neg rax
+1:  ret
+
+# sys_mprotect_none(rdi=addr, rsi=len) -> rax
+.global sys_mprotect_none
+sys_mprotect_none:
+    xor edx, edx                        # PROT_NONE
+    mov eax, FBSD_SYS_MPROTECT
     syscall
     jnc 1f
     neg rax

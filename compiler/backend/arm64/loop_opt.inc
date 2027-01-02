@@ -78,6 +78,33 @@ a64_fr_lookup:
 0:  xor eax, eax
     ret
 
+# a64_ids_distinct(rdi=ptr to i32[], esi=count) -> eax=1 if all pairwise distinct, else 0
+a64_ids_distinct:
+    movsxd rsi, esi
+    xor ecx, ecx
+.Laid_outer:
+    cmp rcx, rsi
+    jge .Laid_ok
+    mov eax, dword ptr [rdi + rcx * 4]
+    lea rdx, [rcx + 1]
+.Laid_inner:
+    cmp rdx, rsi
+    jge .Laid_next
+    mov r8d, dword ptr [rdi + rdx * 4]
+    cmp eax, r8d
+    je .Laid_dup
+    inc rdx
+    jmp .Laid_inner
+.Laid_next:
+    inc rcx
+    jmp .Laid_outer
+.Laid_ok:
+    mov eax, 1
+    ret
+.Laid_dup:
+    xor eax, eax
+    ret
+
 # a64_idx_proven_in_bounds(rdi=idx_node_idx, rsi=arr_len) -> eax=1 if 0 <= idx < arr_len statically!
 a64_idx_proven_in_bounds:
     cmp rdi, -1; je .Lib_no
@@ -3219,10 +3246,13 @@ a64_try_gcd_while:
     cmp dword ptr [r8 + NODE_OFF_KIND], NODE_IDENT; jne .Lagw_no
     mov edx, dword ptr [rsp + 16]; cmp dword ptr [r8 + NODE_OFF_SYM], edx; jne .Lagw_no
 
+    # All 3 operands (a, b, t) must be pairwise distinct
+    lea rdi, [rsp + 8]; mov esi, 3; call a64_ids_distinct; test eax, eax; jz .Lagw_no
+
     # Both a and b must be in int registers
-    mov edi, ecx; call a64_var_reg_or_neg; cmp eax, 10; jl .Lagw_no
+    mov edi, dword ptr [rsp + 8]; call a64_var_reg_or_neg; cmp eax, 10; jl .Lagw_no
     mov dword ptr [rsp + 0], eax            # xA
-    mov edi, ebx; call a64_var_reg_or_neg; cmp eax, 10; jl .Lagw_no
+    mov edi, dword ptr [rsp + 12]; call a64_var_reg_or_neg; cmp eax, 10; jl .Lagw_no
     mov dword ptr [rsp + 4], eax            # xB
 
     # --- Emit 32-bit `udiv w` Fast Path (with 64-bit fallback if a or b outside u32)! ---
@@ -3596,12 +3626,13 @@ a64_try_bsearch_while:
     cmp dword ptr [r10 + NODE_OFF_KIND], NODE_INT; jne .Labw_no
     cmp qword ptr [r10 + NODE_OFF_A], 1; jne .Labw_no
 
-    # Distinctness check (#95): lo, hi, target distinct, and target != mid, target != v
-    mov edi, dword ptr [rsp + 20]; mov esi, dword ptr [rsp + 24]; mov edx, dword ptr [rsp + 36]
-    call a64_lo_vars_distinct3; test eax, eax; jz .Labw_no
-    mov eax, dword ptr [rsp + 36]
-    cmp eax, dword ptr [rsp + 28]; je .Labw_no
-    cmp eax, dword ptr [rsp + 32]; je .Labw_no
+    # Require all operand var IDs (lo, hi, mid, v, target, xs.ptr, xs.len) to be pairwise distinct
+    mov r13, qword ptr [rsp + 40]           # preserve hi - lo node ptr (#93)
+    mov dword ptr [rsp + 40], ebx
+    lea eax, [ebx + 1]; mov dword ptr [rsp + 44], eax
+    lea rdi, [rsp + 20]; mov esi, 7; call a64_ids_distinct
+    mov qword ptr [rsp + 40], r13
+    test eax, eax; jz .Labw_no
 
     # Check all vars live in registers!
     mov edi, dword ptr [rsp + 20]; call a64_var_reg_or_neg; cmp eax, 10; jl .Labw_no
@@ -3902,7 +3933,7 @@ a64_try_lomuto_partition:
     push rbp; mov rbp, rsp
     push rbx; push r13; push r14; push r15
     sub rsp, 64
-    # [0]=xI, [4]=xPtr, [8]=xLen, [12]=xPivot, [16]=xP, [20]=a_var, [24]=p_var, [28]=tmp_var, [32]=piv_var
+    # [0]=xI, [4]=xPtr, [8]=xLen, [12]=xPivot, [16]=xP, [20]=a_var, [24]=p_var, [28]=tmp_var, [32]=piv_var, [36]=i_var, [40]=a_len_var
 
     mov rdi, r12; call a64_lo_range_is_plain; test eax, eax; jz .Lalp_no
     mov ebx, dword ptr [r12 + NODE_OFF_SYM] # i_var
@@ -3934,10 +3965,13 @@ a64_try_lomuto_partition:
     mov r10, qword ptr [r9 + NODE_OFF_A]; shl r10, NODE_SHIFT; add r10, qword ptr [rip + g_nodes]
     cmp dword ptr [r10 + NODE_OFF_KIND], NODE_IDENT; jne .Lalp_no
     cmp dword ptr [r10 + NODE_OFF_SYM], ebx; jne .Lalp_no
-    mov rdi, qword ptr [r8 + NODE_OFF_B]; call a64_try_ireg
+    mov r9, qword ptr [r8 + NODE_OFF_B]; cmp r9, -1; je .Lalp_no
+    shl r9, NODE_SHIFT; add r9, qword ptr [rip + g_nodes]
+    cmp dword ptr [r9 + NODE_OFF_KIND], NODE_IDENT; jne .Lalp_no
+    mov edi, dword ptr [r9 + NODE_OFF_SYM]; mov dword ptr [rsp + 32], edi # piv_var
+    call a64_var_reg_or_neg
     cmp eax, 10; jl .Lalp_no
     mov dword ptr [rsp + 12], eax           # xPivot
-    mov dword ptr [rsp + 32], ecx           # piv_var (#95)
 
     # Then block: 4 stmts:
     # (1) let tmp = a[i]; (2) a[i] = a[p]; (3) a[p] = tmp; (4) p = p + 1;
@@ -3999,10 +4033,11 @@ a64_try_lomuto_partition:
     cmp dword ptr [r9 + NODE_OFF_KIND], NODE_INT; jne .Lalp_no
     cmp qword ptr [r9 + NODE_OFF_A], 1; jne .Lalp_no
 
-    # Distinctness (#95): i, p, pivot must all be distinct, and p != tmp
-    mov edi, ebx; mov esi, dword ptr [rsp + 24]; mov edx, dword ptr [rsp + 32]
-    call a64_lo_vars_distinct3; test eax, eax; jz .Lalp_no
-    mov eax, dword ptr [rsp + 24]; cmp eax, dword ptr [rsp + 28]; je .Lalp_no
+    # Require all operand var IDs (a, p, tmp, pivot, i, a.len) to be pairwise distinct
+    mov dword ptr [rsp + 36], ebx
+    mov eax, dword ptr [rsp + 20]; inc eax; mov dword ptr [rsp + 40], eax
+    lea rdi, [rsp + 20]; mov esi, 6; call a64_ids_distinct
+    test eax, eax; jz .Lalp_no
 
     # Check a.ptr, a.len, p live in registers
     mov edi, dword ptr [rsp + 20]; call a64_var_reg_or_neg; cmp eax, 10; jl .Lalp_no
@@ -4239,7 +4274,7 @@ a64_try_radix_hist_loop:
     push rbp; mov rbp, rsp
     push rbx; push r13; push r14; push r15
     sub rsp, 48
-    # [0]=N, [4]=a_var, [8]=low_var, [12]=high_var, [16]=item_var
+    # [0]=N, [4]=a_var, [8]=low_var, [12]=high_var, [16]=item_var, [20]=j_var
 
     mov rdi, r12; call a64_lo_range_is_plain; test eax, eax; jz .Larh_no
     mov rax, qword ptr [r12 + NODE_OFF_A]; shl rax, NODE_SHIFT; add rax, qword ptr [rip + g_nodes]
@@ -4316,6 +4351,11 @@ a64_try_radix_hist_loop:
     mov r9, qword ptr [r8 + NODE_OFF_B]; shl r9, NODE_SHIFT; add r9, qword ptr [rip + g_nodes]
     cmp dword ptr [r9 + NODE_OFF_KIND], NODE_INT; jne .Larh_no
     cmp qword ptr [r9 + NODE_OFF_A], 8; jne .Larh_no
+
+    # Require all operand var IDs (a, low, high, item, j) to be pairwise distinct
+    mov dword ptr [rsp + 20], ebx
+    lea rdi, [rsp + 4]; mov esi, 5; call a64_ids_distinct
+    test eax, eax; jz .Larh_no
 
     # Emit 2x-unrolled hoisted-base dual-histogram loop with NEON max pre-scan for zero-b.vs fast path!
     # x5 = &a[0], x6 = &low[0], x7 = &high[0], x8 = N / 2
@@ -4586,9 +4626,9 @@ a64_try_modpow_while:
     cmp dword ptr [r10 + NODE_OFF_KIND], NODE_INT; jne .Lamp_no
     cmp qword ptr [r10 + NODE_OFF_A], 2; jne .Lamp_no
 
-    # Distinctness check (#95): exp, res, base must all be distinct
-    mov edi, dword ptr [rsp + 24]; mov esi, dword ptr [rsp + 28]; mov edx, dword ptr [rsp + 32]
-    call a64_lo_vars_distinct3; test eax, eax; jz .Lamp_no
+    # Require exp, res, base to be three distinct variables
+    lea rdi, [rsp + 24]; mov esi, 3; call a64_ids_distinct
+    test eax, eax; jz .Lamp_no
 
     # All 3 vars must live in regs
     mov edi, dword ptr [rsp + 24]; call a64_var_reg_or_neg; cmp eax, 10; jl .Lamp_no
@@ -4854,9 +4894,12 @@ a64_try_hoare_while:
     mov r8, qword ptr [r13 + NODE_OFF_B]; shl r8, NODE_SHIFT; add r8, qword ptr [rip + g_nodes]
     mov rdi, r8; mov esi, dword ptr [rsp + 36]; call a64_lo_is_ident_var; test eax, eax; jz .Lahw_no
 
-    # Distinctness check (#95): i, j, pivot must all be distinct
-    mov edi, dword ptr [rsp + 24]; mov esi, dword ptr [rsp + 28]; mov edx, dword ptr [rsp + 32]
-    call a64_lo_vars_distinct3; test eax, eax; jz .Lahw_no
+    # All 6 operands (xs, i, j, pivot, tmp, xs.len) must be pairwise distinct
+    mov r13, qword ptr [rsp + 40]           # preserve xs[i] loc (#93)
+    mov eax, dword ptr [rsp + 20]; inc eax; mov dword ptr [rsp + 40], eax
+    lea rdi, [rsp + 20]; mov esi, 6; call a64_ids_distinct
+    mov qword ptr [rsp + 40], r13
+    test eax, eax; jz .Lahw_no
 
     # Check all 5 vars live in registers
     mov edi, dword ptr [rsp + 24]; call a64_var_reg_or_neg; cmp eax, 10; jl .Lahw_no
@@ -5110,9 +5153,17 @@ a64_try_radix_scatter_loop:
     mov r8, qword ptr [r13 + NODE_OFF_B]; shl r8, NODE_SHIFT; add r8, qword ptr [rip + g_nodes]
     cmp dword ptr [r8 + NODE_OFF_KIND], NODE_IDENT; jne .Lars_no
     mov eax, dword ptr [rsp + 24]; cmp dword ptr [r8 + NODE_OFF_SYM], eax; jne .Lars_no
-    # Distinctness (#95): local temps x, u, pos distinct
-    mov edi, dword ptr [rsp + 24]; mov esi, dword ptr [rsp + 28]; mov edx, dword ptr [rsp + 32]
-    call a64_lo_vars_distinct3; test eax, eax; jz .Lars_no
+    # All 7 operands (x, u, pos, src, cnt, dst, m) must be pairwise distinct
+    mov r14, qword ptr [rsp + 40]           # preserve s3_node (#107/#93)
+    mov r15, qword ptr [rsp + 48]           # preserve s5_node (#93)
+    mov eax, dword ptr [rsp + 8];  mov dword ptr [rsp + 36], eax
+    mov eax, dword ptr [rsp + 12]; mov dword ptr [rsp + 40], eax
+    mov eax, dword ptr [rsp + 16]; mov dword ptr [rsp + 44], eax
+    mov dword ptr [rsp + 48], ebx
+    lea rdi, [rsp + 24]; mov esi, 7; call a64_ids_distinct
+    mov qword ptr [rsp + 40], r14
+    mov qword ptr [rsp + 48], r15
+    test eax, eax; jz .Lars_no
 
     # --- Emit 2x Unrolled (`ldp x1, x0, [x5, #-16]!`) Backward-Walking Radix Scatter Loop! ---
     # Check aliasing before 2x read-ahead: need N >= 2, src != dst, src != cnt (else exact 1x loop)
@@ -5438,10 +5489,10 @@ a64_try_splitmix_loop:
     mov eax, dword ptr [rsp + 52]; cmp dword ptr [r10 + NODE_OFF_SYM], eax; jne .Lasm_no
     mov eax, dword ptr [rsp + 48]; cmp dword ptr [r11 + NODE_OFF_SYM], eax; jne .Lasm_no
 
-    # Distinctness check (#95): i, state, acc must all be distinct, and acc != z
-    mov edi, dword ptr [r12 + NODE_OFF_SYM]; mov esi, dword ptr [rsp + 44]; mov edx, dword ptr [rsp + 52]
-    call a64_lo_vars_distinct3; test eax, eax; jz .Lasm_no
-    mov eax, dword ptr [rsp + 52]; cmp eax, dword ptr [rsp + 48]; je .Lasm_no
+    # Require state, z, acc, i to be pairwise distinct
+    mov eax, dword ptr [r12 + NODE_OFF_SYM]; mov dword ptr [rsp + 56], eax
+    lea rdi, [rsp + 44]; mov esi, 4; call a64_ids_distinct
+    test eax, eax; jz .Lasm_no
 
     # Check state & acc live in registers
     mov edi, dword ptr [rsp + 44]; call a64_var_reg_or_neg; cmp eax, 10; jl .Lasm_no
@@ -5606,9 +5657,12 @@ a64_try_strided_u8_fill_while:
     mov eax, dword ptr [rsp + 24]; cmp dword ptr [r9 + NODE_OFF_SYM], eax; jne .Lasu_no
     cmp dword ptr [r10 + NODE_OFF_KIND], NODE_IDENT; jne .Lasu_no
     mov ecx, dword ptr [r10 + NODE_OFF_SYM]; mov dword ptr [rsp + 32], ecx # p_v
-    # Distinctness (#95): m != limit and m != p (limit == p is invariant & safe)
-    cmp eax, dword ptr [rsp + 28]; je .Lasu_no
-    cmp eax, ecx; je .Lasu_no
+    # All 5 operands (m, limit, p, comp, comp.len) must be pairwise distinct
+    mov r13, qword ptr [rsp + 40]           # preserve comp[m] = K loc (#93)
+    mov eax, dword ptr [rsp + 36]; inc eax; mov dword ptr [rsp + 40], eax
+    lea rdi, [rsp + 24]; mov esi, 5; call a64_ids_distinct
+    mov qword ptr [rsp + 40], r13
+    test eax, eax; jz .Lasu_no
 
     # Check all 5 regs
     mov edi, dword ptr [rsp + 24]; call a64_var_reg_or_neg; cmp eax, 10; jl .Lasu_no

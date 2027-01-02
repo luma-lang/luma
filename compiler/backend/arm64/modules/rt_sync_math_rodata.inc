@@ -125,7 +125,7 @@ a64_emit_sync_op:
     jmp a64_win_emit_sync_op
 1:  push rbp
     mov rbp, rsp
-    sub rsp, 128                            # [rbp-4..-68]=17 dispatch patches, [rbp-80]=mlock_off, [rbp-84]=munlock_off, [rbp-88]=slab_alloc, [rbp-92]=slab_free
+    sub rsp, 128                            # [rbp-4..-68]=17 dispatch patches, [rbp-80]=mlock_off, [rbp-84]=munlock_off, [rbp-88]=slab_alloc, [rbp-92]=slab_free, [rbp-96]=sp_hi_patch
     push rbx; push r12; push r13; push r14; push r15
 
     # Reserve bss+0x61080..0x6109F for thread-safe 64-byte atomic/mutex/inline-task slab (#665, #248)
@@ -245,7 +245,7 @@ a64_emit_sync_op:
     mov edi, r12d; call a64_patch_b19_here
     WORD_PAIR 0xD2800000, 0xD65F03C0        # mov x0, #0 ; ret
 
-    # op 0: spawn(x1=fn_ptr, x2=arg, x3=extra_args_ptr_or_0) -> x0=handle (1 MiB mmap TCB + stack)
+    # op 0: spawn(x1=fn_ptr, x2=arg_or_nwords, x3=args_buf_or_0) -> x0=handle (1 MiB mmap TCB + stack)
     # On thread-create or mmap failure (#248), runs fn synchronously on current thread and
     # returns a tagged 64B slab slot (slot | 1) holding ret_val so join/await gets the real result.
     mov edi, dword ptr [rbp - 4]; call a64_patch_b26_here
@@ -254,8 +254,8 @@ a64_emit_sync_op:
     .long 0xA9015BF5         # stp x21, x22, [sp, #16]
     .long 0xA9027BFD         # stp x29, x30, [sp, #32]
     .long 0xAA0103F4         # mov x20, x1 (fn_ptr)
-    .long 0xAA0203F5         # mov x21, x2 (arg)
-    .long 0xAA0303F6         # mov x22, x3 (extra_args_ptr or 0)
+    .long 0xAA0203F5         # mov x21, x2 (arg or nwords)
+    .long 0xAA0303F6         # mov x22, x3 (args_buf_ptr or 0)
     WORDS_END
     mov edi, 1; mov esi, 0x100000; call a64_mov_imm64
     call a64_emit_mmap_anon
@@ -268,17 +268,23 @@ a64_emit_sync_op:
     .long 0xF9000674         # str x20, [x19, #8] (fn_ptr)
     .long 0xF9000A75         # str x21, [x19, #16] (arg)
     .long 0xF9000E7F         # str xzr, [x19, #24] (ret_val)
-    # Copy multi-arg async buffer [x22+0..40] into [x19+352..392] if x22 != 0
-    .long 0xB4000136         # cbz x22, +36 (skip multi-arg copy)
-    .long 0xD2800029         # mov x9, #1
-    .long 0xF900AE69         # str x9, [x19, #344]
-    .long 0xA9402AC9         # ldp x9, x10, [x22, #0]
-    .long 0xA9162A69         # stp x9, x10, [x19, #352]
-    .long 0xA9412AC9         # ldp x9, x10, [x22, #16]
-    .long 0xA9172A69         # stp x9, x10, [x19, #368]
-    .long 0xA9422AC9         # ldp x9, x10, [x22, #32]
-    .long 0xA9182A69         # stp x9, x10, [x19, #384]
     WORDS_END
+    # If x22 != 0, copy x21 words (<= 468) from [x22] into [x19 + 352] and set tcb.arg = x19 + 352
+    mov edi, 22; call a64_emit_cbz_ph; mov r15, rax # cbz x22, .copy_done
+    mov edi, 0xF10752BF; call a64_emit32    # cmp x21, #468
+    mov edi, 8; call a64_emit_bcond_ph; mov dword ptr [rbp - 96], eax # b.hi sp_unmap
+    WORDS
+    .long 0x91058269         # add x9, x19, #352
+    .long 0xF9000A69         # str x9, [x19, #16] (tcb.arg = &tcb.args[0])
+    .long 0xAA1603EA         # mov x10, x22 (src)
+    .long 0xAA1503EB         # mov x11, x21 (cnt)
+    .long 0xB40000AB         # cbz x11, +20 (.copy_done)
+    .long 0xF840854C         # ldr x12, [x10], #8
+    .long 0xF800852C         # str x12, [x9], #8
+    .long 0xD100056B         # sub x11, x11, #1
+    .long 0x17FFFFFC         # b -16
+    WORDS_END
+    mov edi, r15d; call a64_patch_b19_here  # .copy_done:
     cmp qword ptr [rip + g_target], TARGET_MACOS_ARM64
     je .Laso_sp_mac
     cmp qword ptr [rip + g_target], TARGET_FREEBSD_ARM64
@@ -306,11 +312,6 @@ a64_emit_sync_op:
     .long 0x910043FF         # add sp, sp, #16
     .long 0xF9400A60         # ldr x0, [x19, #16] (arg)
     .long 0xF9400669         # ldr x9, [x19, #8] (fn_ptr)
-    .long 0xF940AE6A         # ldr x10, [x19, #344]
-    .long 0xB400008A         # cbz x10, +16
-    .long 0xA9560660         # ldp x0, x1, [x19, #352]
-    .long 0xA9570E62         # ldp x2, x3, [x19, #368]
-    .long 0xA9581664         # ldp x4, x5, [x19, #384]
     .long 0xD63F0120         # blr x9
     .long 0xF9000E60         # str x0, [x19, #24] (ret_val)
     .long 0xD5033BBF         # dmb ish
@@ -375,11 +376,6 @@ a64_emit_sync_op:
     .long 0xAA0003F3         # mov x19, x0 (tcb)
     .long 0xF9400A60         # ldr x0, [x19, #16] (arg)
     .long 0xF9400669         # ldr x9, [x19, #8] (fn_ptr)
-    .long 0xF940AE6A         # ldr x10, [x19, #344]
-    .long 0xB400008A         # cbz x10, +16
-    .long 0xA9560660         # ldp x0, x1, [x19, #352]
-    .long 0xA9570E62         # ldp x2, x3, [x19, #368]
-    .long 0xA9581664         # ldp x4, x5, [x19, #384]
     .long 0xD63F0120         # blr x9
     .long 0xF9000E60         # str x0, [x19, #24] (ret_val)
     .long 0xD5033BBF         # dmb ish
@@ -476,11 +472,6 @@ a64_emit_sync_op:
     .long 0xAA0003F3         # mov x19, x0 (tcb)
     .long 0xF9400A60         # ldr x0, [x19, #16] (arg)
     .long 0xF9400669         # ldr x9, [x19, #8] (fn_ptr)
-    .long 0xF940AE6A         # ldr x10, [x19, #344]
-    .long 0xB400008A         # cbz x10, +16
-    .long 0xA9560660         # ldp x0, x1, [x19, #352]
-    .long 0xA9570E62         # ldp x2, x3, [x19, #368]
-    .long 0xA9581664         # ldp x4, x5, [x19, #384]
     .long 0xD63F0120         # blr x9
     .long 0xF9000E60         # str x0, [x19, #24] (ret_val)
     .long 0x889FFE7F         # stlr wzr, [x19, #0] (running = 0)
@@ -503,6 +494,7 @@ a64_emit_sync_op:
 .Laso_sp_common_fail:
     # .sp_unmap: reload fn_ptr/arg from TCB (macOS reused x20/x21 for task/reply) and release 1 MiB stack
     mov edi, r14d; call a64_patch_b19_here
+    mov edi, dword ptr [rbp - 96]; call a64_patch_b19_here
     WORD_PAIR 0xF9400674, 0xF9400A75        # ldr x20, [x19, #8] ; ldr x21, [x19, #16]
     call a64_mov_x0_x19                     # mov x0, x19
     mov edi, 1; mov esi, 0x100000; call a64_mov_imm64
@@ -510,10 +502,8 @@ a64_emit_sync_op:
     # .sp_fail (#248): run synchronously on current thread and store ret_val in tagged 64B slab slot (slot | 1)
     mov edi, r12d; call a64_patch_b19_here
     WORDS
-    .long 0xB40000B6         # cbz x22, +20 (.sp_1arg)
-    .long 0xA94006C0         # ldp x0, x1, [x22, #0]
-    .long 0xA9410EC2         # ldp x2, x3, [x22, #16]
-    .long 0xA94216C4         # ldp x4, x5, [x22, #32]
+    .long 0xB4000076         # cbz x22, +12 (.sp_1arg)
+    .long 0xAA1603E0         # mov x0, x22 (args_buf_ptr for async_thunk)
     .long 0x14000002         # b +8 (.sp_call)
     # .sp_1arg:
     .long 0xAA1503E0         # mov x0, x21
