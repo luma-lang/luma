@@ -317,7 +317,9 @@ sema_index_kind:
     jb .Lse_sl_ro
     cmp ecx, TY_ARRAY_BASE
     jb .Lse_sl_mut
-    jmp .Lse_noindex
+    cmp ecx, TY_ARRAY_BASE + 16
+    jae .Lse_noindex
+    jmp .Lse_sl_chk_var_mut
 .Lse_sl_vec:
     cmp ecx, TY_VEC_AGG
     je .Lse_noindex
