@@ -2981,7 +2981,10 @@ pe_fmt_ipv6_alloc:
     b .Lpe_ret_neg1
 
 .Lpe_op_net_udp_send6:
-    // args: [0]=fd, [16]=buf, [32]=len, [48]=host, [64]=port
+    // args: [0]=fd, [16]=buf, [24]=buf_len, [32]=len, [48]=host, [64]=port
+    ldr x9, [x19, #32]
+    cmp x9, #0
+    b.lt .Lpe_ret_neg1
     sub sp, sp, #48
     ldr x0, [x19, #48]
     mov w1, #28
@@ -2993,8 +2996,10 @@ pe_fmt_ipv6_alloc:
     ldr w2, [x19, #64]
     bl pe_make_sa6
     ldr x0, [x19, #0]
-    ldr x1, [x19, #16]
+    ldp x1, x9, [x19, #16]
     ldr x2, [x19, #32]
+    cmp x2, x9
+    csel x2, x9, x2, hi
     mov x3, #0
     add x4, sp, #16
     mov x5, #28

@@ -674,6 +674,7 @@ tls_ssl3_mac:
     mov x28, x5
     add x0, x27, #80
     blr x20
+    cbz x0, 8f
     str x0, [sp, #64]
     mov x1, x23
     mov x2, #20
@@ -722,7 +723,12 @@ tls_ssl3_mac:
     mov w1, #0
     mov x2, #104
     bl pe_memset
-    ldp x27, x28, [sp, #48]
+    b 9f
+8:  mov x0, x28
+    mov w1, #0
+    mov x2, #20
+    bl pe_memset
+9:  ldp x27, x28, [sp, #48]
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
     ldp x29, x30, [sp], #192
@@ -744,6 +750,7 @@ tls_cbc_mac:
     str x6, [sp, #-16]!
     add x0, x28, #16
     blr x20
+    cbz x0, 8f
     mov x9, x0
     rev x10, x24
     str x10, [x9, #0]
@@ -765,7 +772,12 @@ tls_cbc_mac:
     mov x1, #20
     add x3, x28, #13
     bl pe_hmac_sha1_raw
-    ldp x27, x28, [sp, #48]
+    b 9f
+8:  ldr x0, [sp], #16
+    mov w1, #0
+    mov x2, #20
+    bl pe_memset
+9:  ldp x27, x28, [sp, #48]
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
     ldp x29, x30, [sp], #64
@@ -1225,6 +1237,7 @@ tls_send_record:
     str x11, [sp, #144]
     add x0, x28, #32
     blr x20
+    cbz x0, .Lsr_err
     str x0, [sp, #152]
     mov x1, x25
     mov x2, x26
@@ -1357,6 +1370,7 @@ tls_send_record:
     str x13, [sp, #128]
     add x0, x26, #32
     blr x20
+    cbz x0, .Lsr_err
     mov x28, x0
     add x1, x23, #TLS_WRITE_KEY
     mov x2, #16
@@ -1560,8 +1574,13 @@ tls_recv_record:
     add x13, x27, #13
     add x10, x10, x13
     cmp x10, x9
-    b.hi .Lrr_err
+    b.ls 15f
     mov x14, #TLS_UDP_LEN
+    add x15, x23, x14
+    str xzr, [x15, #0]
+    str xzr, [x15, #8]
+    b .Lrr_err
+15: mov x14, #TLS_UDP_LEN
     add x15, x23, x14
     cmp x10, x9
     b.lo 2f
@@ -1952,6 +1971,7 @@ tls_recv_record:
     str x11, [sp, #136]
     add x0, x11, #32
     blr x20
+    cbz x0, .Lrr_err
     mov x15, x0
     str x15, [sp, #144]
     add x1, x23, #TLS_READ_KEY

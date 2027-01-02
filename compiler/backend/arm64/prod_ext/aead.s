@@ -3470,7 +3470,11 @@ pe_aead_prep:
     cmp x9, #12
     b.ne 9f
     ldr x25, [x19, #56]         // in_len
+    cmp x25, #0
+    b.lt 9f
     ldr x26, [x19, #72]         // out_cap
+    cmp x26, #0
+    b.lt 9f
     ldr x27, [x19, #48]         // in_ptr
     ldr x28, [x19, #64]         // out_ptr
     cbnz x24, 1f

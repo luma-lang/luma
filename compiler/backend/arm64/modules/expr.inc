@@ -1557,12 +1557,13 @@ a64_emit_expr:
     mov edi, 0xAA0003E3; call a64_emit32    # mov x3, x0
     call a64_pop_x1                         # x1 = newLen
     xor edi, edi; call a64_pop              # x0 = &vec
-    # Trap on newLen < 0 (#66); compare against oldLen
+    # Trap on newLen < 0 (#66); load oldLen into x2 first so TRAP_INDEX reports x1=newLen, x2=oldLen
     mov rdi, r12; call a64_set_loc
+    mov edi, 0xF9400402; call a64_emit32    # ldr x2, [x0, #8] (oldLen)
     mov edi, 0xF100003F; call a64_word_b_lt # cmp x1, #0 ; b.lt trap_index
     mov edi, eax; mov esi, TRAP_INDEX; call a64_record_trap
     WORDS
-    .long 0xF9400409         # ldr x9, [x0, #8] (oldLen)
+    .long 0xAA0203E9         # mov x9, x2 (oldLen)
     .long 0xEB09003F         # cmp x1, x9
     WORDS_END
     call a64_b_hi; mov r13, rax             # b.hi .grow
@@ -2459,6 +2460,8 @@ SEC_TEXT
     xor edx, edx
     call a64_emit_user_call
     pop rax
+    test dword ptr [rax + FN_OFF_FLAGS], FLAG_FN_ASYNC
+    jnz .Lae_ret                            # async fn returns f64 bits directly in x0
     cmp dword ptr [rax + FN_OFF_RET_TYPE], TY_F64
     jne .Lae_ret
     mov edi, 0x9E660000; call a64_emit32    # fmov x0, d0 (expr expects int reg x0)

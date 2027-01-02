@@ -841,7 +841,202 @@ def _wait_listening(proc: subprocess.Popen, label: str, timeout: float = 5.0) ->
     return line
 
 
+# --- Pure-Python RFC 8032 Ed25519 & RFC 5280 X.509 v3 DER/PEM certificate builder ---
+
+_ED_P = (1 << 255) - 19
+_ED_L = (1 << 252) + 27742317777372353535851937790883648493
+_ED_D = (-121665 * pow(121666, _ED_P - 2, _ED_P)) % _ED_P
+_ED_I = pow(2, (_ED_P - 1) // 4, _ED_P)
+
+
+def _ed_xrecover(y: int) -> int:
+    xx = (y * y - 1) * pow(_ED_D * y * y + 1, _ED_P - 2, _ED_P) % _ED_P
+    x = pow(xx, (_ED_P + 3) // 8, _ED_P)
+    if (x * x - xx) % _ED_P != 0:
+        x = (x * _ED_I) % _ED_P
+    if x & 1:
+        x = _ED_P - x
+    return x
+
+
+_ED_BY = (4 * pow(5, _ED_P - 2, _ED_P)) % _ED_P
+_ED_BX = _ed_xrecover(_ED_BY)
+_ED_B = (_ED_BX, _ED_BY, 1, (_ED_BX * _ED_BY) % _ED_P)
+
+
+def _ed_add(P: tuple[int, int, int, int], Q: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    X1, Y1, Z1, T1 = P
+    X2, Y2, Z2, T2 = Q
+    A = ((Y1 - X1) * (Y2 - X2)) % _ED_P
+    B = ((Y1 + X1) * (Y2 + X2)) % _ED_P
+    C = (2 * _ED_D * T1 * T2) % _ED_P
+    D = (2 * Z1 * Z2) % _ED_P
+    E = (B - A) % _ED_P
+    F = (D - C) % _ED_P
+    G = (D + C) % _ED_P
+    H = (B + A) % _ED_P
+    return ((E * F) % _ED_P, (G * H) % _ED_P, (F * G) % _ED_P, (E * H) % _ED_P)
+
+
+def _ed_mul(P: tuple[int, int, int, int], e: int) -> tuple[int, int, int, int]:
+    R = (0, 1, 1, 0)
+    Q = P
+    while e > 0:
+        if e & 1:
+            R = _ed_add(R, Q)
+        Q = _ed_add(Q, Q)
+        e >>= 1
+    return R
+
+
+def _ed_enc_pt(P: tuple[int, int, int, int]) -> bytes:
+    X, Y, Z, _ = P
+    zi = pow(Z, _ED_P - 2, _ED_P)
+    x = (X * zi) % _ED_P
+    y = (Y * zi) % _ED_P
+    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+
+def _ed_clamp(seed: bytes) -> tuple[int, bytes]:
+    h = hashlib.sha512(seed).digest()
+    a_bytes = bytearray(h[:32])
+    a_bytes[0] &= 248
+    a_bytes[31] &= 63
+    a_bytes[31] |= 64
+    return int.from_bytes(a_bytes, "little"), h[32:]
+
+
+def ed25519_pub(seed: bytes) -> bytes:
+    a, _ = _ed_clamp(seed)
+    return _ed_enc_pt(_ed_mul(_ED_B, a))
+
+
+def ed25519_sign(seed: bytes, msg: bytes) -> bytes:
+    a, prefix = _ed_clamp(seed)
+    pub = _ed_enc_pt(_ed_mul(_ED_B, a))
+    r = int.from_bytes(hashlib.sha512(prefix + msg).digest(), "little") % _ED_L
+    R = _ed_enc_pt(_ed_mul(_ED_B, r))
+    k = int.from_bytes(hashlib.sha512(R + pub + msg).digest(), "little") % _ED_L
+    S = ((r + k * a) % _ED_L).to_bytes(32, "little")
+    return R + S
+
+
+def _der_len(n: int) -> bytes:
+    if n < 0x80:
+        return bytes([n])
+    b = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(b)]) + b
+
+
+def _der_tlv(tag: int, val: bytes) -> bytes:
+    return bytes([tag]) + _der_len(len(val)) + val
+
+
+def _der_int(n: int) -> bytes:
+    b = n.to_bytes(max(1, (n.bit_length() + 8) // 8), "big")
+    return _der_tlv(0x02, b)
+
+
+def _der_cn(cn: str) -> bytes:
+    oid_cn = _der_tlv(0x06, b"\x55\x04\x03")
+    atv = _der_tlv(0x30, oid_cn + _der_tlv(0x0C, cn.encode("utf-8")))
+    return _der_tlv(0x30, _der_tlv(0x31, atv))
+
+
+def _der_time(ts: str) -> bytes:
+    raw = ts.encode("ascii")
+    tag = 0x17 if len(raw) == 13 else 0x18
+    return _der_tlv(tag, raw)
+
+
+def _pem_wrap(label: str, der: bytes) -> str:
+    b64 = base64.b64encode(der).decode("ascii")
+    lines = [b64[i:i + 64] for i in range(0, len(b64), 64)]
+    return f"-----BEGIN {label}-----\n" + "\n".join(lines) + f"\n-----END {label}-----\n"
+
+
+def ed25519_key_pem(seed: bytes) -> str:
+    pkcs8 = bytes.fromhex("302e020100300506032b657004220420") + seed
+    return _pem_wrap("PRIVATE KEY", pkcs8)
+
+
+def make_x509_ed25519_pem(
+    *,
+    subject_cn: str,
+    issuer_cn: str,
+    subj_pub: bytes,
+    issuer_seed: bytes,
+    not_before: str = "200101000000Z",
+    not_after: str = "491231235959Z",
+    is_ca: bool = False,
+    pathlen: int | None = None,
+    dns_sans: tuple[str, ...] = (),
+    ip_sans: tuple[bytes, ...] = (),
+    serial: int = 1,
+) -> str:
+    alg_ed = _der_tlv(0x30, _der_tlv(0x06, b"\x2b\x65\x70"))
+    ver = _der_tlv(0xA0, _der_int(2))  # v3
+    validity = _der_tlv(0x30, _der_time(not_before) + _der_time(not_after))
+    spki = _der_tlv(0x30, alg_ed + _der_tlv(0x03, b"\x00" + subj_pub))
+    exts = []
+    # BasicConstraints (2.5.29.19)
+    bc_inner = b""
+    if is_ca:
+        bc_inner += _der_tlv(0x01, b"\xff")
+        if pathlen is not None:
+            bc_inner += _der_int(pathlen)
+    bc_val = _der_tlv(0x30, bc_inner)
+    exts.append(_der_tlv(0x30, _der_tlv(0x06, b"\x55\x1d\x13") + _der_tlv(0x01, b"\xff") + _der_tlv(0x04, bc_val)))
+    # SubjectAltName (2.5.29.17)
+    if dns_sans or ip_sans:
+        gns = b""
+        for d in dns_sans:
+            gns += _der_tlv(0x82, d.encode("ascii"))
+        for ip in ip_sans:
+            gns += _der_tlv(0x87, ip)
+        san_val = _der_tlv(0x30, gns)
+        exts.append(_der_tlv(0x30, _der_tlv(0x06, b"\x55\x1d\x11") + _der_tlv(0x04, san_val)))
+    exts_field = _der_tlv(0xA3, _der_tlv(0x30, b"".join(exts)))
+    tbs = _der_tlv(
+        0x30,
+        ver + _der_int(serial) + alg_ed + _der_cn(issuer_cn) + validity + _der_cn(subject_cn) + spki + exts_field,
+    )
+    sig = ed25519_sign(issuer_seed, tbs)
+    cert_der = _der_tlv(0x30, tbs + alg_ed + _der_tlv(0x03, b"\x00" + sig))
+    return _pem_wrap("CERTIFICATE", cert_der)
+
+
 def test_phase4_tls_9versions(td: str):
+    ca_seed = bytes((0x11 + i * 7) & 0xFF for i in range(32))
+    srv_seed = bytes((0x42 + i * 13) & 0xFF for i in range(32))
+    ca_pem = make_x509_ed25519_pem(
+        subject_cn="Luma Test Root CA",
+        issuer_cn="Luma Test Root CA",
+        subj_pub=ed25519_pub(ca_seed),
+        issuer_seed=ca_seed,
+        is_ca=True,
+        serial=100,
+    )
+    srv_cert_pem = make_x509_ed25519_pem(
+        subject_cn="localhost",
+        issuer_cn="Luma Test Root CA",
+        subj_pub=ed25519_pub(srv_seed),
+        issuer_seed=ca_seed,
+        is_ca=False,
+        dns_sans=("localhost",),
+        ip_sans=(b"\x7f\x00\x00\x01", b"\x00" * 15 + b"\x01"),
+        serial=101,
+    )
+    srv_key_pem = ed25519_key_pem(srv_seed)
+    ca_path = os.path.join(td, "test_ca.pem")
+    srv_cert_path = os.path.join(td, "test_srv_cert.pem")
+    srv_key_path = os.path.join(td, "test_srv_key.pem")
+    open(ca_path, "w", encoding="utf-8").write(ca_pem)
+    open(srv_cert_path, "w", encoding="utf-8").write(srv_cert_pem)
+    open(srv_key_path, "w", encoding="utf-8").write(srv_key_pem)
+    cli_env = {**os.environ, "SSL_CERT_FILE": ca_path}
+    cli_env.pop("LUMA_TLS_CA_FILE", None)
+
     srv_lm = os.path.join(td, "tls_srv.lm")
     cli_lm = os.path.join(td, "tls_cli.lm")
     srv_bin = os.path.join(td, "tls_srv")
@@ -849,11 +1044,28 @@ def test_phase4_tls_9versions(td: str):
     open(srv_lm, "w", encoding="utf-8").write("""
 import * as tls from "tls";
 import * as os from "os";
+import * as fs from "fs";
 function main(): i64 {
     const mode = os.argStr(1);
     const ver = os.argStr(2);
     let port = 0;
     try { port = i64.parse(os.argStr(3))?; } catch (e) { return 3; }
+    let certPem = "";
+    let keyPem = "";
+    const certPath = os.argStr(4);
+    const keyPath = os.argStr(5);
+    if (certPath.len() > 0) {
+        switch (fs.readFile(certPath)) {
+            case ok(t): { certPem = t; }
+            case err(_): { return 4; }
+        }
+    }
+    if (keyPath.len() > 0) {
+        switch (fs.readFile(keyPath)) {
+            case ok(t): { keyPem = t; }
+            case err(_): { return 5; }
+        }
+    }
     let v: i64 = 0x0304;
     if (ver == "1.2") { v = 0x0303; }
     else if (ver == "1.1") { v = 0x0302; }
@@ -864,9 +1076,9 @@ function main(): i64 {
     else if (ver == "d1.2") { v = 0xFEFD; }
     else if (ver == "d1.0") { v = 0xFEFF; }
     let srv: i64 = -1;
-    if (mode == "default") { srv = tls.listen("127.0.0.1", port, "", ""); }
-    else if (mode == "dtls") { srv = tls.dtlsListen("127.0.0.1", port, "", "", v, v); }
-    else { srv = tls.listenVersion("127.0.0.1", port, "", "", v, v); }
+    if (mode == "default") { srv = tls.listen("127.0.0.1", port, certPem, keyPem); }
+    else if (mode == "dtls") { srv = tls.dtlsListen("127.0.0.1", port, certPem, keyPem, v, v); }
+    else { srv = tls.listenVersion("127.0.0.1", port, certPem, keyPem, v, v); }
     if (srv < 0) { println("LISTEN_ERR"); return 2; }
     println("LISTENING");
     let c: i64 = -1;
@@ -928,11 +1140,17 @@ function main(): i64 {
     ]
     for sm, sv, cm, cv, host, exp_v in cases:
         p = find_free_port(socktype=socket.SOCK_DGRAM if sm == "dtls" else socket.SOCK_STREAM)
-        ps = subprocess.Popen([srv_bin, sm, sv, str(p)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        ps = subprocess.Popen(
+            [srv_bin, sm, sv, str(p), srv_cert_path, srv_key_path],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
         pc = None
         try:
             _wait_listening(ps, f"{sm}/{sv}")
-            pc = subprocess.Popen([cli_bin, cm, cv, host, str(p)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            pc = subprocess.Popen(
+                [cli_bin, cm, cv, host, str(p)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=cli_env,
+            )
             co, _ = pc.communicate(timeout=4)
             so, _ = ps.communicate(timeout=3)
             assert ps.returncode == 0 and pc.returncode == 0, (sm, sv, host, so, co)
@@ -945,12 +1163,17 @@ function main(): i64 {
     # TLS 1.0, TLS 1.1, SSL 3.0 and SSL 2.0 with ACCEPT_ERR, and still accept TLS 1.2.
     for legacy_ver in ("1.0", "1.1", "ssl3", "ssl2"):
         p = find_free_port()
-        ps = subprocess.Popen([srv_bin, "default", "1.3", str(p)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        ps = subprocess.Popen(
+            [srv_bin, "default", "1.3", str(p), srv_cert_path, srv_key_path],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
         pc = None
         try:
             _wait_listening(ps, f"reject-{legacy_ver}")
-            pc = subprocess.Popen([cli_bin, "tcp", legacy_ver, "127.0.0.1", str(p)],
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            pc = subprocess.Popen(
+                [cli_bin, "tcp", legacy_ver, "127.0.0.1", str(p)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=cli_env,
+            )
             co, _ = pc.communicate(timeout=4)
             so, _ = ps.communicate(timeout=3)
             assert ps.returncode == 1 and so.strip() == "ACCEPT_ERR", (legacy_ver, ps.returncode, so)
@@ -961,12 +1184,17 @@ function main(): i64 {
 
         # Verify default server still accepts TLS 1.2 cleanly after each legacy rejection
         p2 = find_free_port()
-        ps2 = subprocess.Popen([srv_bin, "default", "1.3", str(p2)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        ps2 = subprocess.Popen(
+            [srv_bin, "default", "1.3", str(p2), srv_cert_path, srv_key_path],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
         pc2 = None
         try:
             _wait_listening(ps2, f"accept-1.2-after-{legacy_ver}")
-            pc2 = subprocess.Popen([cli_bin, "tcp", "1.2", "127.0.0.1", str(p2)],
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            pc2 = subprocess.Popen(
+                [cli_bin, "tcp", "1.2", "127.0.0.1", str(p2)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=cli_env,
+            )
             co2, _ = pc2.communicate(timeout=4)
             so2, _ = ps2.communicate(timeout=3)
             assert ps2.returncode == 0 and pc2.returncode == 0, (legacy_ver, so2, co2)
@@ -980,7 +1208,7 @@ function main(): i64 {
     if shutil.which("openssl"):
         for sm, sv, flag in [("tcp", "1.3", "-tls1_3"), ("tcp", "1.2", "-tls1_2"), ("dtls", "d1.2", "-dtls1_2")]:
             p = find_free_port(socktype=socket.SOCK_DGRAM if sm == "dtls" else socket.SOCK_STREAM)
-            ps = subprocess.Popen([srv_bin, sm, sv, str(p)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            ps = subprocess.Popen([srv_bin, sm, sv, str(p), "", ""], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             pc = None
             try:
                 _wait_listening(ps, f"openssl-{flag}")
@@ -995,6 +1223,217 @@ function main(): i64 {
                 _terminate_proc(pc)
                 _terminate_proc(ps)
         print("[PASS] Phase 4: OpenSSL CLI interop (TLS 1.3, TLS 1.2, DTLS 1.2)")
+
+
+def test_phase4_tls_peer_auth(td: str):
+    """C7 X.509 client peer authentication + DA2-3 #11/#12 safety hardening:
+    - Rejects ephemeral self-signed leaf certs (MITM defense)
+    - Validates CA trust anchor & multi-cert chain signatures + BasicConstraints CA:TRUE
+    - Enforces notBefore / notAfter validity on leaf and intermediate certs
+    - Enforces iPAddress SAN (0x87) for IP literals and dNSName SAN for hostnames
+    - Rejects negative len in tls.sendBytes and enforces handle magic / DTLS flag checks."""
+    root_seed = bytes((0x21 + i * 5) & 0xFF for i in range(32))
+    inter_seed = bytes((0x33 + i * 9) & 0xFF for i in range(32))
+    leaf_seed = bytes((0x55 + i * 11) & 0xFF for i in range(32))
+    evil_seed = bytes((0x77 + i * 17) & 0xFF for i in range(32))
+
+    root_pem = make_x509_ed25519_pem(
+        subject_cn="Luma Auth Root CA",
+        issuer_cn="Luma Auth Root CA",
+        subj_pub=ed25519_pub(root_seed),
+        issuer_seed=root_seed,
+        is_ca=True,
+        pathlen=1,
+        serial=1,
+    )
+    inter_pem = make_x509_ed25519_pem(
+        subject_cn="Luma Auth Inter CA",
+        issuer_cn="Luma Auth Root CA",
+        subj_pub=ed25519_pub(inter_seed),
+        issuer_seed=root_seed,
+        is_ca=True,
+        pathlen=0,
+        serial=2,
+    )
+    inter_expired_pem = make_x509_ed25519_pem(
+        subject_cn="Luma Expired Inter CA",
+        issuer_cn="Luma Auth Root CA",
+        subj_pub=ed25519_pub(inter_seed),
+        issuer_seed=root_seed,
+        not_before="200101000000Z",
+        not_after="210101000000Z",
+        is_ca=True,
+        serial=3,
+    )
+    inter_nonca_pem = make_x509_ed25519_pem(
+        subject_cn="Luma NonCA Inter",
+        issuer_cn="Luma Auth Root CA",
+        subj_pub=ed25519_pub(inter_seed),
+        issuer_seed=root_seed,
+        is_ca=False,
+        serial=4,
+    )
+    leaf_chain_pem = make_x509_ed25519_pem(
+        subject_cn="localhost",
+        issuer_cn="Luma Auth Inter CA",
+        subj_pub=ed25519_pub(leaf_seed),
+        issuer_seed=inter_seed,
+        dns_sans=("localhost",),
+        ip_sans=(b"\x7f\x00\x00\x01",),
+        serial=10,
+    ) + inter_pem
+    leaf_exp_inter_pem = make_x509_ed25519_pem(
+        subject_cn="localhost",
+        issuer_cn="Luma Expired Inter CA",
+        subj_pub=ed25519_pub(leaf_seed),
+        issuer_seed=inter_seed,
+        dns_sans=("localhost",),
+        serial=11,
+    ) + inter_expired_pem
+    leaf_nonca_inter_pem = make_x509_ed25519_pem(
+        subject_cn="localhost",
+        issuer_cn="Luma NonCA Inter",
+        subj_pub=ed25519_pub(leaf_seed),
+        issuer_seed=inter_seed,
+        dns_sans=("localhost",),
+        serial=12,
+    ) + inter_nonca_pem
+    leaf_expired_pem = make_x509_ed25519_pem(
+        subject_cn="localhost",
+        issuer_cn="Luma Auth Root CA",
+        subj_pub=ed25519_pub(leaf_seed),
+        issuer_seed=root_seed,
+        not_before="200101000000Z",
+        not_after="210101000000Z",
+        dns_sans=("localhost",),
+        ip_sans=(b"\x7f\x00\x00\x01",),
+        serial=13,
+    )
+    leaf_future_pem = make_x509_ed25519_pem(
+        subject_cn="localhost",
+        issuer_cn="Luma Auth Root CA",
+        subj_pub=ed25519_pub(leaf_seed),
+        issuer_seed=root_seed,
+        not_before="450101000000Z",
+        not_after="480101000000Z",
+        dns_sans=("localhost",),
+        ip_sans=(b"\x7f\x00\x00\x01",),
+        serial=14,
+    )
+    leaf_selfsigned_pem = make_x509_ed25519_pem(
+        subject_cn="localhost",
+        issuer_cn="localhost",
+        subj_pub=ed25519_pub(evil_seed),
+        issuer_seed=evil_seed,
+        dns_sans=("localhost",),
+        ip_sans=(b"\x7f\x00\x00\x01",),
+        serial=15,
+    )
+    leaf_dns_only_pem = make_x509_ed25519_pem(
+        subject_cn="localhost",
+        issuer_cn="Luma Auth Root CA",
+        subj_pub=ed25519_pub(leaf_seed),
+        issuer_seed=root_seed,
+        dns_sans=("localhost",),
+        serial=16,
+    )
+    leaf_wrong_ip_pem = make_x509_ed25519_pem(
+        subject_cn="localhost",
+        issuer_cn="Luma Auth Root CA",
+        subj_pub=ed25519_pub(leaf_seed),
+        issuer_seed=root_seed,
+        dns_sans=("localhost",),
+        ip_sans=(b"\x7f\x00\x00\x02",),
+        serial=17,
+    )
+    leaf_wrong_dns_pem = make_x509_ed25519_pem(
+        subject_cn="other.example",
+        issuer_cn="Luma Auth Root CA",
+        subj_pub=ed25519_pub(leaf_seed),
+        issuer_seed=root_seed,
+        dns_sans=("other.example",),
+        serial=18,
+    )
+
+    def wp(name: str, text: str) -> str:
+        p = os.path.join(td, name)
+        open(p, "w", encoding="utf-8").write(text)
+        return p
+
+    root_path = wp("auth_root.pem", root_pem)
+    leaf_key_path = wp("auth_leaf.key", ed25519_key_pem(leaf_seed))
+    evil_key_path = wp("auth_evil.key", ed25519_key_pem(evil_seed))
+
+    srv_bin = os.path.join(td, "tls_srv")
+    cli_bin = os.path.join(td, "tls_cli")
+    base_env = {k: v for k, v in os.environ.items() if k not in ("LUMA_TLS_CA_FILE", "SSL_CERT_FILE")}
+    ca_env = {**base_env, "LUMA_TLS_CA_FILE": root_path}
+
+    auth_cases = [
+        # (label, cert_pem_or_empty, key_path_or_empty, host, env, expect_ok)
+        ("chain-root-inter-leaf-dns", leaf_chain_pem, leaf_key_path, "localhost", ca_env, True),
+        ("chain-root-inter-leaf-ip", leaf_chain_pem, leaf_key_path, "127.0.0.1", ca_env, True),
+        ("self-signed-mitm-rejected", leaf_selfsigned_pem, evil_key_path, "localhost", ca_env, False),
+        ("self-signed-dev-cert-rejected", "", "", "localhost", base_env, False),
+        ("expired-leaf-rejected", leaf_expired_pem, leaf_key_path, "localhost", ca_env, False),
+        ("not-yet-valid-leaf-rejected", leaf_future_pem, leaf_key_path, "localhost", ca_env, False),
+        ("expired-intermediate-rejected", leaf_exp_inter_pem, leaf_key_path, "localhost", ca_env, False),
+        ("non-ca-intermediate-rejected", leaf_nonca_inter_pem, leaf_key_path, "localhost", ca_env, False),
+        ("missing-ip-san-rejected", leaf_dns_only_pem, leaf_key_path, "127.0.0.1", ca_env, False),
+        ("wrong-ip-san-rejected", leaf_wrong_ip_pem, leaf_key_path, "127.0.0.1", ca_env, False),
+        ("wrong-dns-san-rejected", leaf_wrong_dns_pem, leaf_key_path, "localhost", ca_env, False),
+    ]
+    for label, cpem, kpath, host, env, expect_ok in auth_cases:
+        cpath = wp(f"auth_{label}.pem", cpem) if cpem else ""
+        p = find_free_port()
+        ps = subprocess.Popen(
+            [srv_bin, "default", "1.3", str(p), cpath, kpath],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        pc = None
+        try:
+            _wait_listening(ps, label)
+            pc = subprocess.Popen(
+                [cli_bin, "default", "1.3", host, str(p)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            )
+            co, _ = pc.communicate(timeout=4)
+            so, _ = ps.communicate(timeout=3)
+            if expect_ok:
+                assert pc.returncode == 0 and ps.returncode == 0, (label, pc.returncode, ps.returncode, co, so)
+                assert co.strip() == f"{0x0304}:PONG", (label, co)
+            else:
+                assert pc.returncode != 0, f"{label}: expected client rejection, got rc=0 out={co!r}"
+        finally:
+            _terminate_proc(pc)
+            _terminate_proc(ps)
+
+    # DA2-3 #11/#12: handle magic validation & negative tls.sendBytes rejection
+    p_tcp = find_free_port()
+    p_udp = find_free_port(socktype=socket.SOCK_DGRAM)
+    hard_out = build_and_run(td, "tls_hardening", f"""
+import * as tls from "tls";
+function main(): i64 {{
+    const tcpSrv = tls.listen("127.0.0.1", {p_tcp}, "", "");
+    const dtlsSrv = tls.dtlsListen("127.0.0.1", {p_udp}, "", "", 0xFEFD, 0xFEFC);
+    assert(tcpSrv >= 1 && dtlsSrv >= 1);
+    let buf: u8[8] = [1, 2, 3, 4, 5, 6, 7, 8];
+    // Listener handles must be rejected by connection ops & wrong accept variant
+    assert(tls.send(tcpSrv, "bad") == -1);
+    assert(tls.sendBytes(tcpSrv, buf, 4) == -1);
+    assert(tls.sendBytes(tcpSrv, buf, -1) == -1);
+    assert(tls.recvBytes(tcpSrv, buf) == -1);
+    assert(tls.protocolVersion(tcpSrv) == -1);
+    assert(tls.dtlsAccept(tcpSrv) == -1);
+    assert(tls.accept(dtlsSrv) == -1);
+    tls.close(tcpSrv);
+    tls.close(dtlsSrv);
+    println("HARDENING_OK");
+    return 0;
+}}
+""")
+    assert hard_out.strip() == "HARDENING_OK", hard_out
+    print("[PASS] Phase 4: C7 X.509 CA chain/validity/iPAddress-SAN peer auth + DA2-3 handle/len hardening")
 
 
 def _scan_proc_mem(pid: int, needles: list[bytes]) -> list[int] | None:
@@ -1074,14 +1513,33 @@ def test_phase4_tls_key_scrubbing(td: str):
         port = s.getsockname()[1]
 
     seed = bytes((0xA5 ^ ((i * 37 + 11) & 0xFF)) for i in range(32))
-    pkcs8_der = bytes.fromhex("302e020100300506032b657004220420") + seed
-    key_pem = (
-        "-----BEGIN PRIVATE KEY-----\n"
-        + base64.b64encode(pkcs8_der).decode("ascii")
-        + "\n-----END PRIVATE KEY-----\n"
+    ks_ca_seed = bytes((0x5A ^ ((i * 29 + 7) & 0xFF)) for i in range(32))
+    ks_ca_pem = make_x509_ed25519_pem(
+        subject_cn="Luma KeyScrub CA",
+        issuer_cn="Luma KeyScrub CA",
+        subj_pub=ed25519_pub(ks_ca_seed),
+        issuer_seed=ks_ca_seed,
+        is_ca=True,
+        serial=200,
     )
+    ks_cert_pem = make_x509_ed25519_pem(
+        subject_cn="localhost",
+        issuer_cn="Luma KeyScrub CA",
+        subj_pub=ed25519_pub(seed),
+        issuer_seed=ks_ca_seed,
+        dns_sans=("localhost",),
+        ip_sans=(b"\x7f\x00\x00\x01",),
+        serial=201,
+    )
+    key_pem = ed25519_key_pem(seed)
+    ks_ca_path = os.path.join(td, "ks_ca.pem")
+    ks_cert_path = os.path.join(td, "ed25519.crt")
     key_path = os.path.join(td, "ed25519.key")
+    open(ks_ca_path, "w").write(ks_ca_pem)
+    open(ks_cert_path, "w").write(ks_cert_pem)
     open(key_path, "w").write(key_pem)
+    ks_cli_env = {**os.environ, "SSL_CERT_FILE": ks_ca_path}
+    ks_cli_env.pop("LUMA_TLS_CA_FILE", None)
 
     close_conn_flag = os.path.join(td, "close_conn.flag")
     close_srv_flag = os.path.join(td, "close_srv.flag")
@@ -1097,12 +1555,17 @@ import * as os from "os";
 import * as fs from "fs";
 
 function main(): i64 {{
+    let cert = "";
+    switch (fs.readFile("{ks_cert_path}")) {{
+        case ok(t): {{ cert = t; }}
+        case err(_): {{ return 1; }}
+    }}
     let key = "";
     switch (fs.readFile("{key_path}")) {{
         case ok(t): {{ key = t; }}
         case err(_): {{ return 1; }}
     }}
-    const srv = tls.listen("127.0.0.1", {port}, "", key);
+    const srv = tls.listen("127.0.0.1", {port}, cert, key);
     if (srv < 0) {{ return 2; }}
     println("READY");
     // Accept one failed handshake first (must not leak seed or session state)
@@ -1180,7 +1643,7 @@ function main(): i64 {{
         if c_bad is not None:
             assert c_bad == [1], f"after failed handshake expected [1] seed, got {c_bad}"
 
-        pc = subprocess.Popen([cli_bin], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        pc = subprocess.Popen([cli_bin], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=ks_cli_env)
         assert ps.stdout.readline().strip() == "CONN_OPEN", "server failed to accept 5th conn"
 
         keys = _extract_tls13_keys(ps.pid)
@@ -1230,6 +1693,11 @@ import * as os from "os";
 import * as fs from "fs";
 
 function main(): i64 {{
+    let cert = "";
+    switch (fs.readFile("{ks_cert_path}")) {{
+        case ok(t): {{ cert = t; }}
+        case err(_): {{ return 1; }}
+    }}
     let key = "";
     switch (fs.readFile("{key_path}")) {{
         case ok(t): {{ key = t; }}
@@ -1241,7 +1709,7 @@ function main(): i64 {{
     const cfd = net.tcpAccept(lfd);
     net.close(lfd);
     if (cfd < 0) {{ return 3; }}
-    const c = tls.wrapFd(cfd, 1, "", key, 0x0303, 0x0304);
+    const c = tls.wrapFd(cfd, 1, cert, key, 0x0303, 0x0304);
     if (c < 0) {{ net.close(cfd); return 4; }}
     const m = tls.recv(c, 64);
     tls.send(c, "WRAP_" + m);
@@ -1275,7 +1743,7 @@ function main(): i64 {{
     pc = None
     try:
         assert ps.stdout.readline().strip() == "READY", "wrapFd server failed to listen"
-        pc = subprocess.Popen([wcli_bin], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        pc = subprocess.Popen([wcli_bin], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=ks_cli_env)
         assert ps.stdout.readline().strip() == "WRAPPED_OPEN", "wrapFd server failed handshake"
         wkeys = _extract_tls13_keys(ps.pid)
         if wkeys is not None:
@@ -1297,12 +1765,8 @@ function main(): i64 {{
 
     # Also verify ChaCha20-Poly1305 TLS 1.3 (0x1303) key scrubbing when OpenSSL is present
     if shutil.which("openssl"):
-        cc_cert = os.path.join(td, "cc_cert.pem")
-        cc_key = os.path.join(td, "cc_key.pem")
-        subprocess.check_call([
-            "openssl", "req", "-x509", "-newkey", "ed25519", "-nodes",
-            "-keyout", cc_key, "-out", cc_cert, "-days", "1", "-subj", "/CN=localhost"
-        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        cc_cert = ks_cert_path
+        cc_key = key_path
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.bind(("127.0.0.1", 0))
             cport = s.getsockname()[1]
@@ -1338,7 +1802,7 @@ function main(): i64 {{
         time.sleep(0.35)
         pc = None
         try:
-            pc = subprocess.Popen([cc_bin], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            pc = subprocess.Popen([cc_bin], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=ks_cli_env)
             osrv.stdin.write(b"CHACHA_PONG\n")
             osrv.stdin.flush()
             assert pc.stdout.readline().strip() == "CHACHA_OPEN"
@@ -1371,6 +1835,7 @@ def main():
         test_crc32_lengths(td)
         test_gzip_and_ipv6(td)
         test_phase4_tls_9versions(td)
+        test_phase4_tls_peer_auth(td)
         test_phase4_tls_key_scrubbing(td)
 
 

@@ -524,7 +524,9 @@ xpe_chacha_poly_raw:
 .Lxpe_aead_go:
     cmp qword ptr [r12 + 24], 12; jne .Lxpe_ret_neg1
     mov r9,  qword ptr [r12 + 56]                   # in_len
+    test r9, r9; js .Lxpe_ret_neg1
     mov r10, qword ptr [r12 + 72]                   # out_cap
+    test r10, r10; js .Lxpe_ret_neg1
     mov rdi, qword ptr [r12 + 48]                   # in_ptr
     mov rsi, qword ptr [r12 + 64]                   # out_ptr
     test r8d, r8d; jnz 1f

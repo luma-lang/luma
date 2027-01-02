@@ -1094,6 +1094,8 @@ a64_analyze_fn:
 11: cmp r8, -1; je 12f
     mov rax, r8; shl rax, NODE_SHIFT; add rax, qword ptr [rip + g_nodes]
     mov r9d, dword ptr [rax + NODE_OFF_TYPE]
+    test dword ptr [r12 + FN_OFF_FLAGS], FLAG_FN_ASYNC
+    jnz 111f                                # async fn: f64 params arrive in GPR x0..x6 / stack
     cmp r9d, TY_F64
     jne 111f
     inc edx
@@ -1804,7 +1806,7 @@ a64_emit_fexpr_into:
     cmp rbx, qword ptr [rip + g_fn_count]
     jae .Lafe_fallback
     mov rax, rbx; shl rax, FN_SHIFT; add rax, qword ptr [rip + g_fns]
-    test dword ptr [rax + FN_OFF_FLAGS], FLAG_EXTERN
+    test dword ptr [rax + FN_OFF_FLAGS], FLAG_EXTERN | FLAG_FN_ASYNC
     jnz .Lafe_fallback
     mov rdi, r12
     mov esi, -1
@@ -3056,8 +3058,15 @@ a64_load_slice_pair:
     mov edi, r13d; mov esi, eax; shr esi, 16; call a64_mov_imm64
     pop r13; pop r12; pop rbx; ret
 .Lalsp_expr_vec:
-    call a64_emit_expr                      # x0 = &vec
-    mov edi, 0xAA0003E9; call a64_emit32    # mov x9, x0
+    mov ebx, dword ptr [rax + NODE_OFF_TYPE]
+    call a64_emit_expr                      # x0 = &vec or &fixed_arr[0]
+    movzx edx, bl
+    cmp edx, TY_ARRAY_BASE; jb 1f
+    cmp edx, TY_ARRAY_BASE + 16; jae 1f
+    mov edi, r12d; xor esi, esi; call a64_mov_rr            # mov x<ptr_reg>, x0
+    mov edi, r13d; mov esi, ebx; shr esi, 16; call a64_mov_imm64 # mov x<len_reg>, #arr_len
+    pop r13; pop r12; pop rbx; ret
+1:  mov edi, 0xAA0003E9; call a64_emit32    # mov x9, x0
     jmp .Lalsp_vec_load
 .Lalsp_vec:
     mov edi, ebx; mov esi, 9; call a64_emit_vec_ptr
@@ -3081,16 +3090,22 @@ a64_emit_user_call:
     push r13
     push r14
     push r15
-    sub rsp, 96
+    sub rsp, 112
     # [rsp+0]=sret_dst_var, [rsp+4]=sret_is_ptr, [rsp+8]=fn_ptr, [rsp+16]=is_sret
     # [rsp+24]=arg_count, [rsp+32..47]=u8 push_is_fp[16], [rsp+48..63]=u8 push_reg[16]
     # [rsp+64]=x_total, [rsp+72]=f_total, [rsp+80]=frame_bytes, [rsp+88]=n_spill
+    # [rsp+96]=is_async (1 if callee has FLAG_FN_ASYNC -> pass f64 args in GPRs x0..x6 / stack)
     mov r12, rdi
     mov dword ptr [rsp + 0], esi
     mov dword ptr [rsp + 4], edx
     mov ebx, dword ptr [r12 + NODE_OFF_SYM]
     mov rax, rbx; shl rax, FN_SHIFT; add rax, qword ptr [rip + g_fns]
     mov qword ptr [rsp + 8], rax
+
+    xor ecx, ecx
+    test dword ptr [rax + FN_OFF_FLAGS], FLAG_FN_ASYNC
+    setnz cl
+    mov qword ptr [rsp + 96], rcx
 
     xor ecx, ecx
     test dword ptr [rax + FN_OFF_FLAGS], FLAG_FN_SRET
@@ -3129,7 +3144,10 @@ a64_emit_user_call:
     cmp r10, -1; je 1f
     mov rax, r10; shl rax, NODE_SHIFT; add rax, qword ptr [rip + g_nodes]
     mov esi, dword ptr [rax + NODE_OFF_TYPE]
-    movsxd r10, dword ptr [rax + NODE_OFF_NEXT]
+    cmp qword ptr [rsp + 96], 0; je 101f
+    cmp esi, TY_F64; jne 101f
+    mov esi, TY_I64
+101:movsxd r10, dword ptr [rax + NODE_OFF_NEXT]
 1:  mov edx, 7
     sub edx, r11d
     cmp esi, TY_F64; jne 10f
@@ -3175,7 +3193,10 @@ a64_emit_user_call:
     cmp r10, -1; je 3f
     mov rax, r10; shl rax, NODE_SHIFT; add rax, qword ptr [rip + g_nodes]
     mov esi, dword ptr [rax + NODE_OFF_TYPE]
-    movsxd r10, dword ptr [rax + NODE_OFF_NEXT]
+    cmp qword ptr [rsp + 96], 0; je 301f
+    cmp esi, TY_F64; jne 301f
+    mov esi, TY_I64
+301:movsxd r10, dword ptr [rax + NODE_OFF_NEXT]
 3:  movzx eax, sil
     cmp eax, TY_SLICE_BASE; jb 4f
     cmp eax, TY_ARRAY_BASE; jb .Laeuc_general
@@ -3192,7 +3213,10 @@ a64_emit_user_call:
     cmp r10, -1; je 43f
     mov rax, r10; shl rax, NODE_SHIFT; add rax, qword ptr [rip + g_nodes]
     mov esi, dword ptr [rax + NODE_OFF_TYPE]
-    movsxd r10, dword ptr [rax + NODE_OFF_NEXT]
+    cmp qword ptr [rsp + 104], 0; je 431f   # +8 for push rsi
+    cmp esi, TY_F64; jne 431f
+    mov esi, TY_I64
+431:movsxd r10, dword ptr [rax + NODE_OFF_NEXT]
 43: mov edx, 7; sub edx, r11d
     cmp esi, TY_F64; jne 44f
     inc r11d
@@ -3244,7 +3268,10 @@ a64_emit_user_call:
     cmp r14, -1; je 1f
     mov rax, r14; shl rax, NODE_SHIFT; add rax, qword ptr [rip + g_nodes]
     mov esi, dword ptr [rax + NODE_OFF_TYPE]
-    movsxd r14, dword ptr [rax + NODE_OFF_NEXT]
+    cmp qword ptr [rsp + 96], 0; je 102f
+    cmp esi, TY_F64; jne 102f
+    mov esi, TY_I64
+102:movsxd r14, dword ptr [rax + NODE_OFF_NEXT]
 1:  movzx eax, sil
     cmp eax, TY_SLICE_BASE; jb 10f
     cmp eax, TY_ARRAY_BASE; jae 10f
@@ -3290,7 +3317,10 @@ a64_emit_user_call:
     cmp r10, -1; je 1f
     mov rax, r10; shl rax, NODE_SHIFT; add rax, qword ptr [rip + g_nodes]
     mov esi, dword ptr [rax + NODE_OFF_TYPE]
-    movsxd r10, dword ptr [rax + NODE_OFF_NEXT]
+    cmp qword ptr [rsp + 96], 0; je 103f
+    cmp esi, TY_F64; jne 103f
+    mov esi, TY_I64
+103:movsxd r10, dword ptr [rax + NODE_OFF_NEXT]
 1:  mov edx, 7; sub edx, r11d
     cmp esi, TY_F64; jne 2f
     inc r11d
@@ -3314,7 +3344,10 @@ a64_emit_user_call:
     cmp r14, -1; je 1f
     mov rax, r14; shl rax, NODE_SHIFT; add rax, qword ptr [rip + g_nodes]
     mov ecx, dword ptr [rax + NODE_OFF_TYPE]
-    movsxd r14, dword ptr [rax + NODE_OFF_NEXT]
+    cmp qword ptr [rsp + 96], 0; je 104f
+    cmp ecx, TY_F64; jne 104f
+    mov ecx, TY_I64
+104:movsxd r14, dword ptr [rax + NODE_OFF_NEXT]
 1:  movzx edx, cl
     cmp edx, TY_SLICE_BASE; jb .Laeuc_gscalar
     cmp edx, TY_ARRAY_BASE; jae .Laeuc_gscalar
@@ -3460,7 +3493,10 @@ a64_emit_user_call:
     cmp r14, -1; je 1f
     mov rax, r14; shl rax, NODE_SHIFT; add rax, qword ptr [rip + g_nodes]
     mov ecx, dword ptr [rax + NODE_OFF_TYPE]
-    movsxd r14, dword ptr [rax + NODE_OFF_NEXT]
+    cmp qword ptr [rsp + 96], 0; je 105f
+    cmp ecx, TY_F64; jne 105f
+    mov ecx, TY_I64
+105:movsxd r14, dword ptr [rax + NODE_OFF_NEXT]
 1:  movzx edx, cl
     cmp edx, TY_SLICE_BASE; jb .Laeuc_mscalar
     cmp edx, TY_ARRAY_BASE; jae .Laeuc_mscalar
@@ -3554,7 +3590,7 @@ a64_emit_user_call:
     jmp .Laeuc_done
 
 .Laeuc_done:
-    add rsp, 96
+    add rsp, 112
     pop r15; pop r14; pop r13; pop r12; pop rbx
     leave
     ret
@@ -3945,7 +3981,7 @@ a64_inl_check_fn:
     inc rax; jmp 1b
 2:
     mov r12, rdi; shl r12, FN_SHIFT; add r12, qword ptr [rip + g_fns]
-    test dword ptr [r12 + FN_OFF_FLAGS], FLAG_EXTERN; jnz .Laic_no
+    test dword ptr [r12 + FN_OFF_FLAGS], FLAG_EXTERN | FLAG_FN_ASYNC; jnz .Laic_no
     cmp dword ptr [r12 + FN_OFF_NPARAMS], 7; ja .Laic_no
     movzx eax, word ptr [r12 + FN_OFF_NVARS]
     cmp eax, 32; ja .Laic_no
@@ -4400,7 +4436,7 @@ a64_try_fcsel_ret_chain:
 .Lafrc_chk_f64:
     mov rax, qword ptr [rip + a64_cur_fn_idx]
     shl rax, FN_SHIFT; add rax, qword ptr [rip + g_fns]
-    test dword ptr [rax + FN_OFF_FLAGS], FLAG_FN_SRET; jnz .Lafrc_no
+    test dword ptr [rax + FN_OFF_FLAGS], FLAG_FN_SRET | FLAG_FN_ASYNC; jnz .Lafrc_no
     cmp dword ptr [rax + FN_OFF_RET_TYPE], TY_F64; jne .Lafrc_no
 
     # Handle f64-returning `return self(...)` tail calls before stmt.inc routes to .Las_ret_f64 (#622)

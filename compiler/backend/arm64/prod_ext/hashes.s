@@ -1081,21 +1081,43 @@ pe_hmac_sha512_raw:
     ldp x29, x30, [sp], #448
     ret
 
-// pe_hkdf_expand_raw(x0=prk32, x1=info, x2=ilen, x3=out, x4=olen)
+// pe_hkdf_expand_raw(x0=prk32, x1=info, x2=ilen, x3=out, x4=olen) -> x0=0 ok, -1 err
 pe_hkdf_expand_raw:
-    sub sp, sp, #640
+    sub sp, sp, #656
     stp x29, x30, [sp, #0]
     mov x29, sp
     stp x23, x24, [sp, #16]
     stp x25, x26, [sp, #32]
     stp x27, x28, [sp, #48]
-    // [sp+64..95]: T(32B), [sp+96..607]: msg buf (512B), [sp+608]: olen, [sp+616]: pos, [sp+624]: ctr
+    // [sp+64..95]: T(32B), [sp+96..607]: msg buf (512B),
+    // [sp+608]: olen, [sp+616]: pos, [sp+624]: msg_buf, [sp+632]: msg_cap, [sp+640]: ret_val
     mov x23, x0             // prk32
     mov x24, x1             // info
     mov x25, x2             // ilen
     mov x26, x3             // out
     str x4, [sp, #608]      // olen
     str xzr, [sp, #616]     // pos = 0
+    str xzr, [sp, #632]     // msg_cap = 0 (stack)
+    str xzr, [sp, #640]     // ret_val = 0
+    mov x9, #0x1000000
+    cmp x25, x9
+    b.hi .Lhk_err           // reject negative or >16 MiB info
+    mov x9, #8160
+    cmp x4, x9
+    b.hi .Lhk_err           // reject negative or >255*32 olen
+    cmp x25, #479
+    b.hi .Lhk_alloc         // 32 + ilen + 1 <= 512 => ilen <= 479
+    add x9, sp, #96
+    str x9, [sp, #624]
+    b .Lhk_init
+.Lhk_alloc:
+    add x0, x25, #33
+    blr x20
+    cbz x0, .Lhk_err
+    str x0, [sp, #624]
+    add x9, x25, #33
+    str x9, [sp, #632]
+.Lhk_init:
     mov x27, #0             // tlen = 0
     mov x28, #1             // ctr = 1
 
@@ -1104,23 +1126,23 @@ pe_hkdf_expand_raw:
     ldr x10, [sp, #608]
     cmp x9, x10
     b.hs .Lhk_done
-    add x0, sp, #96
     cbz x27, 1f
+    ldr x0, [sp, #624]
     add x1, sp, #64
     mov x2, #32
     bl pe_memcpy
-1:  add x0, sp, #96
+1:  ldr x0, [sp, #624]
     add x0, x0, x27
     mov x1, x24
     mov x2, x25
     bl pe_memcpy
-    add x11, sp, #96
+    ldr x11, [sp, #624]
     add x12, x27, x25
     strb w28, [x11, x12]
     add x3, x12, #1
     mov x0, x23
     mov x1, #32
-    add x2, sp, #96
+    mov x2, x11
     add x4, sp, #64
     bl pe_hmac_sha256_raw
     mov x27, #32
@@ -1141,16 +1163,25 @@ pe_hkdf_expand_raw:
     str x9, [sp, #616]
     b .Lhk_loop
 
+.Lhk_err:
+    mov x9, #-1
+    str x9, [sp, #640]
 .Lhk_done:
-    add x0, sp, #64
+    ldr x2, [sp, #632]
+    cbz x2, 8f
+    ldr x0, [sp, #624]
+    mov w1, #0
+    bl pe_memset
+8:  add x0, sp, #64
     mov w1, #0
     mov x2, #544
     bl pe_memset
+    ldr x0, [sp, #640]
     ldp x27, x28, [sp, #48]
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
     ldp x29, x30, [sp, #0]
-    add sp, sp, #640
+    add sp, sp, #656
     ret
 
 // ============================================================================
@@ -1280,19 +1311,27 @@ pe_hkdf_expand_raw:
 // Op 6: crypto.hkdfExpand(prkHex: str, info: str, outLen: i64) -> hex str
 .Lpe_op_hkdf_exp:
     sub sp, sp, #320
+    stp xzr, xzr, [sp, #0]
+    stp xzr, xzr, [sp, #16]
     ldr x23, [x19, #0]
     ldr x24, [x19, #16]
     ldr x25, [x19, #32]
+    cmp x25, #0
+    b.le .Lpe_hkdf_exp_empty
     cmp x25, #255
     b.ls 1f
     mov x25, #255
 1:  mov x0, x23
     bl pe_strlen
+    cmp x0, #64
+    b.ne .Lpe_hkdf_exp_empty
     mov x1, x0
     mov x0, x23
     mov x2, sp
     mov x3, #32
     bl pe_hex_to_bytes
+    cmp x0, #32
+    b.ne .Lpe_hkdf_exp_empty
     mov x0, x24
     bl pe_strlen
     mov x2, x0
@@ -1301,8 +1340,22 @@ pe_hkdf_expand_raw:
     add x3, sp, #32
     mov x4, x25
     bl pe_hkdf_expand_raw
+    cmp x0, #0
+    b.lt .Lpe_hkdf_exp_empty
     add x0, sp, #32
     mov x1, x25
     bl pe_bytes_to_hex
+    b .Lpe_hkdf_exp_done
+.Lpe_hkdf_exp_empty:
+    mov x0, sp
+    mov x1, #0
+    bl pe_bytes_to_hex
+.Lpe_hkdf_exp_done:
+    mov x23, x0
+    mov x0, sp
+    mov w1, #0
+    mov x2, #320
+    bl pe_memset
+    mov x0, x23
     add sp, sp, #320
     b .Lpe_ret

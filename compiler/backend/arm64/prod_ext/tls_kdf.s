@@ -373,44 +373,67 @@ pe_hmac_sha384_tls:
 // ============================================================================
 // 3. RFC 8446 HKDF-Expand-Label (SHA-256 & SHA-384, TLS 1.3 / DTLS 1.3, #683)
 // ============================================================================
-// pe_hkdf_expand_raw384(x0=prk48, x1=info, x2=ilen, x3=out, x4=olen)
+// pe_hkdf_expand_raw384(x0=prk48, x1=info, x2=ilen, x3=out, x4=olen) -> x0=0 ok, -1 err
 pe_hkdf_expand_raw384:
-    sub sp, sp, #656
+    sub sp, sp, #672
     stp x29, x30, [sp, #0]
     mov x29, sp
     stp x23, x24, [sp, #16]
     stp x25, x26, [sp, #32]
     stp x27, x28, [sp, #48]
-    // [sp+64..111]: T(48B), [sp+112..623]: msg buf(512B), [sp+624]: olen, [sp+632]: pos
+    // [sp+64..111]: T(48B), [sp+112..623]: msg buf(512B),
+    // [sp+624]: olen, [sp+632]: pos, [sp+640]: chunk,
+    // [sp+648]: msg_buf, [sp+656]: msg_cap (0=stack), [sp+664]: ret_val
     mov x23, x0
     mov x24, x1
     mov x25, x2
     mov x26, x3
     str x4, [sp, #624]
     str xzr, [sp, #632]
+    str xzr, [sp, #656]
+    str xzr, [sp, #664]
+    mov x9, #0x1000000
+    cmp x25, x9
+    b.hi 8f                     // reject negative or >16 MiB info
+    mov x9, #12240
+    cmp x4, x9
+    b.hi 8f                     // reject negative or >255*48 olen
+    cmp x25, #463
+    b.hi .Lhk384_alloc          // 48 + ilen + 1 <= 512 => ilen <= 463
+    add x9, sp, #112
+    str x9, [sp, #648]
+    b .Lhk384_init
+.Lhk384_alloc:
+    add x0, x25, #49
+    blr x20
+    cbz x0, 8f
+    str x0, [sp, #648]
+    add x9, x25, #49
+    str x9, [sp, #656]
+.Lhk384_init:
     mov x27, #0                 // tlen
     mov x28, #1                 // ctr
 1:  ldr x9, [sp, #632]
     ldr x10, [sp, #624]
     cmp x9, x10
     b.hs 9f
-    add x0, sp, #112
     cbz x27, 2f
+    ldr x0, [sp, #648]
     add x1, sp, #64
     mov x2, #48
     bl pe_memcpy
-2:  add x0, sp, #112
+2:  ldr x0, [sp, #648]
     add x0, x0, x27
     mov x1, x24
     mov x2, x25
     bl pe_memcpy
-    add x11, sp, #112
+    ldr x11, [sp, #648]
     add x12, x27, x25
     strb w28, [x11, x12]
     add x3, x12, #1
     mov x0, x23
     mov x1, #48
-    add x2, sp, #112
+    mov x2, x11
     add x4, sp, #64
     mov x5, #1
     bl pe_hmac_sha512_raw
@@ -432,11 +455,23 @@ pe_hkdf_expand_raw384:
     add x9, x9, x11
     str x9, [sp, #632]
     b 1b
-9:  ldp x27, x28, [sp, #48]
+8:  mov x9, #-1
+    str x9, [sp, #664]
+9:  ldr x2, [sp, #656]
+    cbz x2, 91f
+    ldr x0, [sp, #648]
+    mov w1, #0
+    bl pe_memset
+91: add x0, sp, #64
+    mov w1, #0
+    mov x2, #560
+    bl pe_memset
+    ldr x0, [sp, #664]
+    ldp x27, x28, [sp, #48]
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
     ldp x29, x30, [sp, #0]
-    add sp, sp, #656
+    add sp, sp, #672
     ret
 
 // pe_hkdf_expand_label_ex(x0=secret, x1=label_cstr, x2=ctx, x3=ctx_len, x4=out, x5=out_len, x6=is384)
@@ -1525,7 +1560,7 @@ pe_ed25519_pub_raw:
     ldp x29, x30, [sp], #352
     ret
 
-// pe_ed25519_sign_raw(x0=seed32, x1=msg, x2=mlen, x3=sig64)
+// pe_ed25519_sign_raw(x0=seed32, x1=msg, x2=mlen, x3=sig64) -> x0=0 ok, -1 err
 pe_ed25519_sign_raw:
     sub sp, sp, #560
     stp x29, x30, [sp, #0]
@@ -1535,6 +1570,9 @@ pe_ed25519_sign_raw:
     mov x23, x1             // msg
     mov x24, x2             // mlen
     mov x26, x3             // sig64
+    mov x9, #0x7fffffff
+    cmp x24, x9
+    b.hi .Leds_err
     // [sp+48..111]: h64, [sp+112..143]: pub32, [sp+144..207]: rhash64, [sp+208..239]: rsc32,
     // [sp+240..271]: ksc32, [sp+272..399]: B128, [sp+400..527]: pt128
     mov x1, #32
@@ -1559,6 +1597,7 @@ pe_ed25519_sign_raw:
     bl ed_encode
     add x0, x24, #64
     blr x20
+    cbz x0, .Leds_err_scrub
     mov x25, x0
     mov x0, x25
     add x1, sp, #80
@@ -1612,6 +1651,16 @@ pe_ed25519_sign_raw:
     mov w1, #0
     mov x2, #224
     bl pe_memset
+    mov x0, #0
+    b .Leds_ret
+.Leds_err_scrub:
+    add x0, sp, #48
+    mov w1, #0
+    mov x2, #224
+    bl pe_memset
+.Leds_err:
+    mov x0, #-1
+.Leds_ret:
     ldp x25, x26, [sp, #32]
     ldp x23, x24, [sp, #16]
     ldp x29, x30, [sp, #0]

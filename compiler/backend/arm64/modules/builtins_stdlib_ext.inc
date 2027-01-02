@@ -201,6 +201,8 @@ a64_stdlib_op:
 # Cold fallback (first-call init or non-24MHz/1GHz clock) lives out-of-line after function epilogue!
 # Clobbers: x0, x9..x11 (fast path); x0..x18, x30 (cold fallback call)
 .Lac_time_now_ns:
+    cmp qword ptr [rip + g_target], TARGET_WINDOWS_ARM64
+    je .Lac_tnn_win64
     cmp qword ptr [rip + g_target], TARGET_MACOS_ARM64
     jne .Lac_tnn_call
     cmp qword ptr [rip + a64_time_cold_cnt], 8192
@@ -223,6 +225,36 @@ a64_stdlib_op:
     mov dword ptr [rdx + rcx * 8 + 4], r8d  # resume_off
     inc rcx
     mov qword ptr [rip + a64_time_cold_cnt], rcx
+    jmp .Lae_ret
+.Lac_tnn_win64:
+    # Windows ARM64: QueryPerformanceFrequency + QueryPerformanceCounter
+    # Compute (cnt / freq) * 1_000_000_000 + ((cnt % freq) * 1_000_000_000) / freq; 0 if freq <= 0.
+    WORD_PAIR 0xD10043FF, 0x910023E0        # sub sp, sp, #16 ; add x0, sp, #8 (&freq)
+    mov edi, WIN_IAT_PERF_FREQUENCY; call a64_emit_win_call
+    mov r13, qword ptr [rip + g_code_len]
+    mov edi, 0x34000000; call a64_emit32    # cbz w0, .zero
+    mov edi, 0x910003E0; call a64_emit32    # mov x0, sp (&cnt)
+    mov edi, WIN_IAT_PERF_COUNTER; call a64_emit_win_call
+    mov r14, qword ptr [rip + g_code_len]
+    mov edi, 0x34000000; call a64_emit32    # cbz w0, .zero
+    mov edi, 0xA9402BE9; call a64_emit32    # ldp x9, x10, [sp] (x9=cnt, x10=freq)
+    mov edi, 0xF100015F; call a64_word_b_le # cmp x10, #0 ; b.le .zero
+    mov r15, rax
+    mov edi, 11; mov esi, 1000000000; call a64_mov_imm64 # x11 = 1_000_000_000
+    WORDS
+    .long 0x9ACA092C         # udiv x12, x9, x10 (q = cnt / freq)
+    .long 0x9B0AA58D         # msub x13, x12, x10, x9 (r = cnt % freq)
+    .long 0x9B0B7DAD         # mul  x13, x13, x11 (r * 1e9)
+    .long 0x9ACA09AD         # udiv x13, x13, x10 ((r * 1e9) / freq)
+    .long 0x9B0B3580         # madd x0, x12, x11, x13 (q * 1e9 + (r * 1e9) / freq)
+    WORDS_END
+    call a64_emit_b_ph; push rax            # b .done
+    mov edi, r13d; call a64_patch_b19_here
+    mov edi, r14d; call a64_patch_b19_here
+    mov edi, r15d; call a64_patch_b19_here
+    call a64_zero_x0                        # mov x0, #0
+    pop rdi; call a64_patch_b26_here
+    mov edi, 0x910043FF; call a64_emit32    # add sp, sp, #16
     jmp .Lae_ret
 .Lac_tnn_call:
     xor edi, edi; mov esi, 8; call a64_stdlib_op
@@ -466,6 +498,23 @@ a64_hoist_rand_exit:
 
 # 1-arg stdlib_ext ops: sha256(0), b64Enc(4), hexEnc(6), sleepUs(11), rand.seed(12), basename(18), dirname(19), ext(20)
 .Lac_se_1arg:
+    cmp ebx, BUILTIN_TIME_SLEEP_US; jne .Lac_se_1arg_common
+    cmp qword ptr [rip + g_target], TARGET_WINDOWS_ARM64; jne .Lac_se_1arg_common
+    # Windows ARM64: convert us > 0 to ceiling ms = (us - 1)/1000 + 1 and call HELPER_OS_MISC(op=1 -> Sleep)
+    call a64_expr_a
+    mov edi, 0xF100001F; call a64_emit32    # cmp x0, #0
+    mov edi, 13; call a64_emit_bcond_ph; mov r14, rax # b.le .done
+    WORDS
+    .long 0xD1000400         # sub x0, x0, #1
+    .long 0xD2807D09         # mov x9, #1000
+    .long 0x9AC90800         # udiv x0, x0, x9
+    .long 0x91000400         # add x0, x0, #1
+    .long 0xD2800021         # mov x1, #1 (HELPER_OS_MISC op=1: sleepMs)
+    WORDS_END
+    mov edi, HELPER_OS_MISC; mov esi, HBIT2_OS_MISC; call a64_emit_bl_helper2
+    mov edi, r14d; mov rsi, qword ptr [rip + g_code_len]; call a64_patch_b19
+    jmp .Lae_ret
+.Lac_se_1arg_common:
     mov r14d, 0;  cmp ebx, BUILTIN_CRYPTO_SHA256; je 1f
     mov r14d, 24; cmp ebx, BUILTIN_CRYPTO_MD5;    je 1f
     mov r14d, 4;  cmp ebx, BUILTIN_ENC_B64_ENC;   je 1f

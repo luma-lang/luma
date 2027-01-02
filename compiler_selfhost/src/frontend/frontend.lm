@@ -3354,7 +3354,7 @@ function indexFunctions(ir: i64[], mem: u8[]) {
     while (i > 0) {
         i -= 1;
         const b = FN_BASE(ir) + i * 6;
-        if ((ir[b + 5] & 536870911) == 0) {
+        if ((ir[b + 5] & 268435455) == 0) {
             const head = base + nameBucket(mem, ir[b], ir[b + 1]);
             ir[base + 1024 + i] = ir[head];
             ir[head] = i + 1;
@@ -3796,7 +3796,7 @@ function findMethod(ir: i64[], mem: u8[], stidLen: i64, pos: i64): i64 {
     const cnt = ir[ST_FN_CNT()];
     for (let i: i64 = 0; i < cnt; i = i + 1) {
         const b = FN_BASE(ir) + i * 6;
-        if ((ir[b + 5] & 536870911) == stid + 1 && srcEqSrc(mem, ir[b + 0], ir[b + 1], pos, len)) { return i; }
+        if ((ir[b + 5] & 268435455) == stid + 1 && srcEqSrc(mem, ir[b + 0], ir[b + 1], pos, len)) { return i; }
     }
     return -1;
 }
@@ -8999,8 +8999,9 @@ function safeLambdaBody(ir: i64[], fid: i64, allowCall: bool): bool {
 
 // ARM64 has one saved arena cursor. Mark each iteration after its condition
 // and rewind at the step label, including when the body uses continue.
-// Reject calls (which can set another mark) and all forms of pointer
-// publication. Stores to older slots must target a known scalar variable.
+// Only allow direct calls already verified not to set another mark or escape
+// pointers, and reject all forms of pointer publication. Stores to older slots
+// must target a known scalar variable.
 function armTextBody(ir: i64[], start: i64, first: i64, cond: i64) {
     if ((ir[ST_TARGET()] != TGT_LINUX_A64() && ir[ST_TARGET()] != TGT_MACOS_A64()) || ir[ST_LOOP_DEP()] != 1) { return; }
     const end = ir[ST_IR_CNT()];
@@ -9026,6 +9027,11 @@ function armTextBody(ir: i64[], start: i64, first: i64, cond: i64) {
         if (op == OP_SB_APP_BYTE() || op == OP_TRAP() || op == OP_PANIC()) { continue; }
         if (op == OP_SB_TO_STR() || op == OP_ASCII_CASE() || (op == OP_TEXT() && a != 11)) {
             alloc = true;
+            continue;
+        }
+        if (op == OP_CALL() && (ir[ST_NEED_EXTRA()] & TEXT_MAY_ESCAPE()) == 0 &&
+            a >= 0 && a < ir[ST_FN_CNT()] && (ir[FN_BASE(ir) + a * 6 + 5] & 1073741824) != 0) {
+            if ((ir[FN_BASE(ir) + a * 6 + 5] & 268435456) != 0) { alloc = true; }
             continue;
         }
         if (op == OP_CLOSURE() && b >= 0 && safeLambdaBody(ir, a, false)) {
@@ -9661,51 +9667,6 @@ function parseStmtOpt(ir: i64[], mem: u8[], needSemi: bool) {
                 checkLoopMoves(ir, mem, movBefore, loopSymMark);
             }
             mergeMoves(ir, movBefore, ir[resultTable(ir) + 42], false);
-            const bodyIrEnd = ir[ST_IR_CNT()];
-            // Linux checks the complete body below, including stores to containers.
-            if (ir[ST_LOOP_DEP()] == 1 && ir[ST_TARGET()] == TGT_MACOS_A64()) {
-                let hasAlloc = false;
-                let canRewind = true;
-                for (let bi = bodyIrStart; bi < bodyIrEnd; bi = bi + 1) {
-                    const bop = ir[IR_BASE(ir) + bi * 3];
-                    const ba = ir[IR_BASE(ir) + bi * 3 + 1];
-                    if (bop == OP_SB_TO_STR() || bop == OP_PROD_EXT()) { hasAlloc = true; }
-                    if (bop == OP_RET()) { canRewind = false; }
-                    if (bop == OP_CALL()) {
-                        if (ba < 0 || ba >= ir[ST_FN_CNT()] || (ir[FN_BASE(ir) + ba * 6 + 5] & 1073741824) == 0) { canRewind = false; }
-                    }
-                    if (bop == OP_STORE() && ba < markSlot) {
-                        // Reject only if storing to an outer str/unknown slot
-                        let isOuterStr = false;
-                        const sc = ir[ST_SYM_CNT()];
-                        for (let si2: i64 = 0; si2 < sc; si2 = si2 + 1) {
-                            const sb2 = SYM_BASE(ir) + si2 * 8;
-                            if (ir[sb2 + 4] == ba && (ir[sb2 + 3] == TY_STR() || ir[sb2 + 3] > TY_F64())) { isOuterStr = true; }
-                        }
-                        if (isOuterStr) { canRewind = false; }
-                    }
-                }
-                if (hasAlloc && canRewind) {
-                    // Insert OP_ALLOC_MARK before loopIrStart and OP_ALLOC_REWIND before step + after end
-                    emitIR(ir, OP_ALLOC_REWIND(), 0, 0);
-                    // Shift [loopIrStart .. end) right by 1 to insert OP_ALLOC_MARK at loopIrStart
-                    const endNow = ir[ST_IR_CNT()];
-                    if (endNow < IR_MAX(ir)) {
-                        ir[ST_IR_CNT()] = endNow + 1;
-                        for (let sh = endNow; sh > loopIrStart; sh = sh - 1) {
-                            const dp = IR_BASE(ir) + sh * 3;
-                            const sp = IR_BASE(ir) + (sh - 1) * 3;
-                            ir[dp + 0] = ir[sp + 0];
-                            ir[dp + 1] = ir[sp + 1];
-                            ir[dp + 2] = ir[sp + 2];
-                        }
-                        const mp = IR_BASE(ir) + loopIrStart * 3;
-                        ir[mp + 0] = OP_ALLOC_MARK();
-                        ir[mp + 1] = 0;
-                        ir[mp + 2] = 0;
-                    }
-                }
-            }
             emitIR(ir, OP_LABEL(), lStep, 0);
             armTextBody(ir, bodyIrStart, markSlot, -1);
             for (let si: i64 = 0; si < stepCnt; si = si + 1) {
@@ -10827,16 +10788,50 @@ function endFunction(ir: i64[], fid: i64, funcIRIdx: i64, paramWords: i64, markL
     ir[rt + 38] = 0;
     const fnEndIr = ir[ST_IR_CNT()];
     emitIR(ir, OP_ENDFUNC(), fid, 0);
-    if (markLeaf) {
-        // Mark pure non-allocating leaf functions so callers can safely rewind HLP_ALLOC around calls to them
-        let isPureLeaf = true;
-        for (let fi2 = funcIRIdx + 1; fi2 < fnEndIr; fi2 = fi2 + 1) {
-            const fop = ir[IR_BASE(ir) + fi2 * 3];
-            if (fop == OP_CALL() || fop == OP_SB_TO_STR() || fop == OP_PROD_EXT() || fop == OP_ALLOC_MARK()) {
-                isPureLeaf = false;
+    if (markLeaf && (ir[ST_NEED_EXTRA()] & TEXT_MAY_ESCAPE()) == 0 && ir[ST_VEC_CNT()] == 0) {
+        // Mark allowlisted callees that cannot clobber the ARM64 arena mark or escape pointers.
+        const meta = FN_BASE(ir) + fid * 6;
+        const retTy = ir[meta + 2];
+        const pcnt = ir[meta + 3];
+        const sig = ir[meta + 4];
+        let isArmSafe = (ir[meta + 5] & 805306367) == 0 && retTy >= TY_VOID() && retTy <= TY_F64() && pcnt >= 0 && sig > 0;
+        if (isArmSafe) {
+            for (let j = 0; j < pcnt; j += 1) {
+                const spec = ir[sig + j];
+                const t = spec & 255;
+                if (t < TY_INT() || t > TY_F64() || (spec != t && spec != (t | 768))) { isArmSafe = false; break; }
             }
         }
-        if (isPureLeaf) { ir[FN_BASE(ir) + fid * 6 + 5] = ir[FN_BASE(ir) + fid * 6 + 5] | 1073741824; }
+        let hasAlloc = false;
+        if (isArmSafe) {
+            for (let fi2 = funcIRIdx + 1; fi2 < fnEndIr; fi2 = fi2 + 1) {
+                const p = IR_BASE(ir) + fi2 * 3;
+                const fop = ir[p];
+                const fa = ir[p + 1];
+                if (fop == OP_RET()) { continue; }
+                if (fop >= OP_PUSH_INT() && fop <= OP_JZ()) { continue; }
+                if (fop >= OP_POP() && fop <= OP_CAST()) { continue; }
+                if (fop >= OP_STR_LEN() && fop <= OP_STR_EQ()) { continue; }
+                if (fop == OP_IDX_LOAD() || fop == OP_TRAP() || fop == OP_PANIC()) { continue; }
+                if (fop == OP_F64_ADD() || fop == OP_F64_SUB() || fop == OP_F64_MUL() || fop == OP_F64_DIV() ||
+                    fop == OP_I64_TO_F64() || fop == OP_F64_TO_I64() || fop == OP_F64_NEG() || fop == OP_FLOAT_CAST() || fop == OP_F64_CMP()) { continue; }
+                if (fop == OP_ASCII_CASE() || (fop == OP_TEXT() && fa >= 0 && fa <= 14 && fa != 11)) {
+                    hasAlloc = true;
+                    continue;
+                }
+                if (fop == OP_CALL() && fa >= 0 && fa < ir[ST_FN_CNT()] && (ir[FN_BASE(ir) + fa * 6 + 5] & 1073741824) != 0) {
+                    if ((ir[FN_BASE(ir) + fa * 6 + 5] & 268435456) != 0) { hasAlloc = true; }
+                    continue;
+                }
+                isArmSafe = false;
+                break;
+            }
+        }
+        if (isArmSafe) {
+            let flags = 1073741824;
+            if (hasAlloc) { flags = flags | 268435456; }
+            ir[meta + 5] = ir[meta + 5] | flags;
+        }
     }
     ir[IR_BASE(ir) + funcIRIdx * 3 + 2] = (paramWords << 24) | (ir[ST_SLOT_NEXT()] & 0xFFFFFF);
 }
@@ -11089,7 +11084,7 @@ export function compileFrontend(ir: i64[], mem: u8[]): i64 {
                 const pp = ir[name + 1];
                 const pl = ir[name + 2];
                 const pln = peekLine(ir);
-                const spec = parseParamSpec(ir, mem, (ir[FN_BASE(ir) + fid * 6 + 5] & 536870911) - 1);
+                const spec = parseParamSpec(ir, mem, (ir[FN_BASE(ir) + fid * 6 + 5] & 268435455) - 1);
                 if ((spec >> 16) != 0) {
                     reportErr(ir, "E0401", "array parameters are not supported", "use a slice parameter", pln);
                 }

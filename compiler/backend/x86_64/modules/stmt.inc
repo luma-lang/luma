@@ -24,6 +24,59 @@ cg_emit_deferred:
     pop qword ptr [rip + cg_list_stmt]
 1:  ret
 
+# cg_break_target_key() -> rax = active break-target key (preserves rdi):
+# (cg_sw_depth | 0x40000000) when inside a switch at the current loop depth, else cg_loop_depth.
+cg_break_target_key:
+    mov rax, qword ptr [rip + cg_loop_depth]
+    mov r9, qword ptr [rip + cg_sw_depth]
+    test r9, r9; jz 1f
+    cmp r9, 64; jae 1f
+    lea r10, [rip + cg_sw_lstack]
+    cmp rax, qword ptr [r10 + r9 * 8]; jne 1f
+    mov eax, r9d; or eax, 0x40000000
+1:  ret
+
+# Unwind all defer frames inside the current loop, including any enclosing switch
+# arm defers inside that loop, for `continue;`.
+cg_emit_deferred_continue:
+    cmp qword ptr [rip + backend_defer_frame], 0
+    je 9f
+    push rbx
+    push r12
+    push qword ptr [rip + cg_list_stmt]
+    push qword ptr [rip + cg_fact_n]
+    mov rbx, qword ptr [rip + backend_defer_frame]
+    push rbx
+    mov qword ptr [rip + backend_defer_frame], 0
+    mov r12, qword ptr [rip + cg_loop_depth]
+1:  mov rax, qword ptr [rbx + DEFER_EXIT_LOOP]
+    cmp rax, r12
+    je 2f
+    test eax, 0x40000000
+    jz 3f
+    mov ecx, eax
+    and ecx, 0x3FFFFFFF
+    test ecx, ecx
+    jz 3f
+    cmp ecx, 64
+    jae 3f
+    lea rdx, [rip + cg_sw_lstack]
+    cmp qword ptr [rdx + rcx * 8], r12
+    jne 3f
+2:  mov rdi, qword ptr [rbx + 8]
+    call qword ptr [rbx + 32]
+    mov rbx, qword ptr [rbx]
+    test rbx, rbx
+    jnz 1b
+3:  pop qword ptr [rip + backend_defer_frame]
+    pop rdi
+    call cg_fact_undo
+    call cg_bchk_clear
+    pop qword ptr [rip + cg_list_stmt]
+    pop r12
+    pop rbx
+9:  ret
+
 # cg_tok_alu_op(edi=token) -> eax = x86-64 r/m64, r64 ALU opcode
 cg_tok_alu_op:
     mov eax, 0x01
@@ -89,7 +142,8 @@ cg_emit_stmt:
 .Lcs_block:
     test dword ptr [r12 + NODE_OFF_FLAGS], FLAG_DEFER_SCOPE
     jz 1f
-    mov rsi, qword ptr [rip + cg_loop_depth]
+    call cg_break_target_key
+    mov rsi, rax
     mov rdx, qword ptr [rip + cg_try_frame]
     lea rcx, [rip + cg_emit_block]
     call backend_emit_defer_scope
@@ -3161,20 +3215,11 @@ cg_range_is_unsigned:
 .Lcs_jumps_full:
     call backend_too_many_jumps
 .Lcs_break:
-    mov rdx, qword ptr [rip + cg_loop_depth]
-    mov r9, qword ptr [rip + cg_sw_depth]
-    test r9, r9; jz 1f
-    cmp r9, 64; jae 1f
-    lea r10, [rip + cg_sw_lstack]
-    cmp rdx, qword ptr [r10 + r9 * 8]; jne 1f
-    mov edx, r9d; or edx, 0x40000000
-    jmp 2f
-1:  push rdx
-    mov rsi, rdx
+    call cg_break_target_key
+    push rax
+    mov rsi, rax
     mov edi, DEFER_EXIT_LOOP
     call cg_emit_deferred
-    pop rdx
-2:  push rdx
     call emit_jmp_op
     mov rbx, qword ptr [rip + g_code_len]
     call emit_zero32
@@ -3188,9 +3233,7 @@ cg_range_is_unsigned:
     jmp .Lcs_ret
 
 .Lcs_continue:
-    mov rsi, qword ptr [rip + cg_loop_depth]
-    mov edi, DEFER_EXIT_LOOP
-    call cg_emit_deferred
+    call cg_emit_deferred_continue
     # Duplicate the normal increment and test once near the top of a
     # range. This avoids a forward jump on each pass through a common
     # early continue. Only exhaustion jumps forward to the shared exit.

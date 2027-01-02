@@ -395,36 +395,51 @@ xpe_hmac_sha384_tls:
     mov r9d, 1
     jmp xpe_hmac_sha512_raw
 
-# xpe_hkdf_expand_raw384(rdi=prk48, rsi=info, rdx=ilen, rcx=out, r8=olen) (#683)
+# xpe_hkdf_expand_raw384(rdi=prk48, rsi=info, rdx=ilen, rcx=out, r8=olen) -> rax=0 ok, -1 err (#683)
 xpe_hkdf_expand_raw384:
     push rbp; mov rbp, rsp
     push rbx; push r12
-    sub rsp, 624
+    sub rsp, 640
     # [rsp+0..47]: T(48B), [rsp+48..559]: msg(512B)
     # [rsp+560]: prk48, [rsp+568]: info, [rsp+576]: ilen,
-    # [rsp+584]: out, [rsp+592]: olen, [rsp+600]: pos, [rsp+608]: chunk
+    # [rsp+584]: out, [rsp+592]: olen, [rsp+600]: pos, [rsp+608]: chunk,
+    # [rsp+616]: msg_buf, [rsp+624]: msg_cap (0=stack), [rsp+632]: ret_val
     mov qword ptr [rsp+560], rdi
     mov qword ptr [rsp+568], rsi
     mov qword ptr [rsp+576], rdx
     mov qword ptr [rsp+584], rcx
     mov qword ptr [rsp+592], r8
     mov qword ptr [rsp+600], 0
-    xor ebx, ebx                    # tlen = 0 (0 or 48)
+    mov qword ptr [rsp+624], 0
+    mov qword ptr [rsp+632], 0
+    cmp rdx, 0x1000000; ja 8f       # reject negative or >16 MiB info
+    cmp r8, 12240; ja 8f            # reject negative or >255*48 olen
+    cmp rdx, 463; ja 0f             # 48 + ilen + 1 <= 512 => ilen <= 463
+    lea rax, [rsp+48]
+    mov qword ptr [rsp+616], rax
+    jmp 10f
+0:  lea rdi, [rdx+49]
+    call r13
+    test rax, rax; jz 8f
+    mov qword ptr [rsp+616], rax
+    mov rax, qword ptr [rsp+576]; add rax, 49
+    mov qword ptr [rsp+624], rax
+10: xor ebx, ebx                    # tlen = 0 (0 or 48)
     mov r12d, 1                     # ctr = 1
 1:  mov rax, qword ptr [rsp+600]
     cmp rax, qword ptr [rsp+592]; jae 9f
     test rbx, rbx; jz 2f
-    lea rdi, [rsp+48]; mov rsi, rsp; mov edx, 48; call xpe_memcpy
-2:  lea rdi, [rsp+48+rbx]
+    mov rdi, qword ptr [rsp+616]; mov rsi, rsp; mov edx, 48; call xpe_memcpy
+2:  mov rdi, qword ptr [rsp+616]; add rdi, rbx
     mov rsi, qword ptr [rsp+568]
     mov rdx, qword ptr [rsp+576]
     call xpe_memcpy
+    mov rdx, qword ptr [rsp+616]
     mov rcx, rbx; add rcx, qword ptr [rsp+576]
-    mov byte ptr [rsp+48+rcx], r12b
+    mov byte ptr [rdx+rcx], r12b
     inc rcx
     mov rdi, qword ptr [rsp+560]
     mov esi, 48
-    lea rdx, [rsp+48]
     mov r8, rsp
     mov r9d, 1
     call xpe_hmac_sha512_raw
@@ -438,7 +453,13 @@ xpe_hkdf_expand_raw384:
     mov rax, qword ptr [rsp+608]
     add qword ptr [rsp+600], rax
     jmp 1b
-9:  add rsp, 624; pop r12; pop rbx; pop rbp; ret
+8:  mov qword ptr [rsp+632], -1
+9:  mov rdx, qword ptr [rsp+624]
+    test rdx, rdx; jz 91f
+    mov rdi, qword ptr [rsp+616]; xor esi, esi; call xpe_memset
+91: mov rdi, rsp; xor esi, esi; mov edx, 560; call xpe_memset
+    mov rax, qword ptr [rsp+632]
+    add rsp, 640; pop r12; pop rbx; pop rbp; ret
 
 # xpe_hkdf_expand_label(rdi=secret32, rsi=label_cstr, rdx=ctx, rcx=ctx_len, r8=out, r9=out_len)
 # xpe_hkdf_expand_label_ex(..., [rsp+8]=is384) (#683)
@@ -650,7 +671,7 @@ xpe_ed25519_pub_raw:
     mov rdi, rsp; xor esi, esi; mov edx, 64; call xpe_memset
     add rsp, 328; pop rbx; pop rbp; ret
 
-# xpe_ed25519_sign_raw(rdi=seed32, rsi=msg, rdx=mlen, rcx=sig64)
+# xpe_ed25519_sign_raw(rdi=seed32, rsi=msg, rdx=mlen, rcx=sig64) -> rax=0 ok, -1 err
 xpe_ed25519_sign_raw:
     push rbp; mov rbp, rsp
     push rbx; push r12
@@ -658,12 +679,15 @@ xpe_ed25519_sign_raw:
     mov qword ptr [rsp+512], rsi    # msg
     mov qword ptr [rsp+520], rdx    # mlen
     mov qword ptr [rsp+528], rcx    # sig64
+    cmp rdx, 0x7fffffff; ja .Lxeds_err
     mov esi, 32; mov rdx, rsp; xor ecx, ecx; call xpe_sha512_raw
     and byte ptr [rsp+0], 248; and byte ptr [rsp+31], 63; or byte ptr [rsp+31], 64
     lea rdi, [rsp+224]; call xed_base_pt
     lea rdi, [rsp+352]; lea rsi, [rsp+224]; mov rdx, rsp; call xed_scalarmult
     lea rdi, [rsp+64];  lea rsi, [rsp+352]; call xed_encode
-    mov rdi, qword ptr [rsp+520]; add rdi, 64; call r13; mov rbx, rax
+    mov rdi, qword ptr [rsp+520]; add rdi, 64; call r13
+    test rax, rax; jz .Lxeds_err_scrub
+    mov rbx, rax
     mov rdi, rbx; lea rsi, [rsp+32]; mov edx, 32; call xpe_memcpy
     lea rdi, [rbx+32]; mov rsi, qword ptr [rsp+512]; mov rdx, qword ptr [rsp+520]; call xpe_memcpy
     mov rdi, rbx; mov rsi, qword ptr [rsp+520]; add rsi, 32; lea rdx, [rsp+96]; xor ecx, ecx; call xpe_sha512_raw
@@ -677,6 +701,12 @@ xpe_ed25519_sign_raw:
     lea rdi, [rsp+192]; lea rsi, [rsp+96]; call xed_sc_reduce
     mov rdi, qword ptr [rsp+528]; add rdi, 32; lea rsi, [rsp+192]; mov rdx, rsp; lea rcx, [rsp+160]; call xed_sc_muladd
     mov rdi, rsp; xor esi, esi; mov edx, 224; call xpe_memset
+    xor eax, eax
+    add rsp, 544; pop r12; pop rbx; pop rbp; ret
+.Lxeds_err_scrub:
+    mov rdi, rsp; xor esi, esi; mov edx, 224; call xpe_memset
+.Lxeds_err:
+    mov rax, -1
     add rsp, 544; pop r12; pop rbx; pop rbp; ret
 
 # ============================================================================

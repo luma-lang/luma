@@ -451,6 +451,13 @@ xed_decode:
     mov rdi, rsp; mov edx, 32; call xpe_memcpy
     movzx r14d, byte ptr [rsp+31]; shr r14d, 7
     and byte ptr [rsp+31], 0x7f
+    # Reject non-canonical y >= p (p = 2^255 - 19, RFC 8032 §5.1.3)
+    mov rax, qword ptr [rsp+0];  sub rax, -19
+    mov rcx, qword ptr [rsp+8];  sbb rcx, -1
+    mov rdx, qword ptr [rsp+16]; sbb rdx, -1
+    mov r8, 0x7fffffffffffffff
+    mov r9, qword ptr [rsp+24];  sbb r9, r8
+    jae 8f
     mov qword ptr [rsp+192], 1; mov qword ptr [rsp+200], 0
     mov qword ptr [rsp+208], 0; mov qword ptr [rsp+216], 0
     lea rdi, [rsp+32];  mov rsi, rsp; call xfe_sq
@@ -487,7 +494,12 @@ xed_decode:
     or  rax, qword ptr [rsp+240]; or rax, qword ptr [rsp+248]
     jnz 8f
 3:  lea rdi, [rsp+128]; lea rsi, [rsp+128]; call xfe_freeze
-    movzx eax, byte ptr [rsp+128]; and eax, 1; cmp eax, r14d; je 4f
+    # Reject x == 0 && sign == 1 (RFC 8032 §5.1.3)
+    mov rax, qword ptr [rsp+128]; or rax, qword ptr [rsp+136]
+    or  rax, qword ptr [rsp+144]; or rax, qword ptr [rsp+152]
+    jnz 31f
+    test r14d, r14d; jnz 8f
+31: movzx eax, byte ptr [rsp+128]; and eax, 1; cmp eax, r14d; je 4f
     xor eax, eax
     mov qword ptr [rsp+224], rax; mov qword ptr [rsp+232], rax
     mov qword ptr [rsp+240], rax; mov qword ptr [rsp+248], rax
@@ -781,6 +793,7 @@ xp256_swap32:
     mov rdi, qword ptr [r12+0]; mov rsi, qword ptr [r12+16]
     mov rdx, qword ptr [r12+24]; mov rcx, qword ptr [r12+32]
     call xpe_ed25519_sign_raw
+    test rax, rax; js .Lxpe_ret_neg1
     mov eax, 64; jmp .Lxpe_ret
 
 # xpe_ed25519_verify_raw(rdi=pub32, rsi=msg, rdx=mlen, rcx=sig64) -> rax=1 ok, 0 fail (C7)
@@ -795,6 +808,7 @@ xpe_ed25519_verify_raw:
     mov qword ptr [rsp+680], rsi
     mov qword ptr [rsp+688], rdx
     mov qword ptr [rsp+696], rcx
+    cmp rdx, 0x7fffffff; ja 7f
     mov rax, rcx
     mov r8, qword ptr [rax+32]; sub r8, qword ptr [rip+.Lxed_L+0]
     mov r8, qword ptr [rax+40]; sbb r8, qword ptr [rip+.Lxed_L+8]

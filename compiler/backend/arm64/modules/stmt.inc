@@ -2226,13 +2226,12 @@ a64_emit_for_range_reg:
     jne 1f
     mov r8d, r9d
     or r8d, 0x40000000
-    jmp 2f
 1:  push r8
     mov rsi, r8
     mov edi, DEFER_EXIT_LOOP
     call backend_emit_deferred
     pop r8
-2:  push r8
+    push r8
     call a64_emit_b_ph
     pop r8
     mov rcx, qword ptr [rip + a64_brk_cnt]
@@ -2268,9 +2267,11 @@ a64_emit_for_range_reg:
     test dword ptr [rax + FN_OFF_FLAGS], FLAG_FN_SRET
     jnz .Las_ret_sret
     mov rdi, qword ptr [r12 + NODE_OFF_A]
+    test dword ptr [rax + FN_OFF_FLAGS], FLAG_FN_ASYNC
+    jnz 20f                                 # async fn returns f64 bits directly in x0
     cmp dword ptr [rax + FN_OFF_RET_TYPE], TY_F64
     je .Las_ret_f64
-    cmp rdi, -1
+20: cmp rdi, -1
     je 1f
     mov rcx, rdi; shl rcx, NODE_SHIFT; add rcx, qword ptr [rip + g_nodes]
     # The accumulator check for an additive recursive return belongs
@@ -2570,7 +2571,17 @@ a64_emit_for_range_reg:
     test dword ptr [r12 + NODE_OFF_FLAGS], FLAG_DEFER_SCOPE
     jz 1f
     mov rsi, qword ptr [rip + a64_loop_depth]
-    mov rdx, qword ptr [rip + a64_try_frame]
+    mov r9, qword ptr [rip + a64_sw_depth]
+    test r9, r9
+    jz 2f
+    cmp r9, 64
+    jae 2f
+    lea r10, [rip + a64_sw_lstack]
+    cmp rsi, qword ptr [r10 + r9 * 8]
+    jne 2f
+    mov esi, r9d
+    or esi, 0x40000000
+2:  mov rdx, qword ptr [rip + a64_try_frame]
     lea rcx, [rip + a64_emit_block]
     call backend_emit_defer_scope
     jmp .Las_ret

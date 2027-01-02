@@ -738,7 +738,10 @@ a64_emit_drop_epilogue:
     shl rax, FN_SHIFT
     add rax, qword ptr [rip + g_fns]
     mov ebx, dword ptr [rax + FN_OFF_RET_TYPE]
-    cmp ebx, TY_F64
+    test dword ptr [rax + FN_OFF_FLAGS], FLAG_FN_ASYNC
+    jz 50f
+    xor ebx, ebx                            # async fn returns f64 bits in x0, not d0
+50: cmp ebx, TY_F64
     jne 5f
     mov edi, 0xFC1F0FE0; call a64_emit32    # str d0, [sp, #-16]!
     jmp 6f
@@ -1246,7 +1249,7 @@ a64_emit_fn:
     # Pass 3: Record tail-recursion loop entry right after prologue (before storing incoming params!)
     mov qword ptr [rip + a64_tre_eligible], 0
     mov qword ptr [rip + a64_tre_tail_stmt], -1
-    test dword ptr [r12 + FN_OFF_FLAGS], FLAG_FN_SRET | FLAG_EXTERN
+    test dword ptr [r12 + FN_OFF_FLAGS], FLAG_FN_SRET | FLAG_EXTERN | FLAG_FN_ASYNC
     jnz .Laf_tre_skip
     cmp qword ptr [rip + a64_has_spill_params], 0
     jne .Laf_tre_skip
@@ -1291,9 +1294,11 @@ a64_emit_fn:
     shl rax, NODE_SHIFT
     add rax, qword ptr [rip + g_nodes]
     push rax                                # [rsp+0] = NODE_PARAM ptr, [rsp+8] = sidx
+    test dword ptr [r12 + FN_OFF_FLAGS], FLAG_FN_ASYNC
+    jnz 10f                                 # async fn: f64 params arrive in GPR x0..x6 / stack
     cmp dword ptr [rax + NODE_OFF_TYPE], TY_F64
     je .Laf_pf64
-    cmp ebx, 7
+10: cmp ebx, 7
     jae .Laf_pint_spill
     mov edi, dword ptr [rax + NODE_OFF_SYM]
     mov esi, ebx
@@ -1438,6 +1443,8 @@ a64_emit_fn:
 
 .Laf_implicit_ret:
     # Implicit return 0
+    test dword ptr [r12 + FN_OFF_FLAGS], FLAG_FN_ASYNC
+    jnz 1f                                  # async fn returns f64 bits in x0
     cmp dword ptr [r12 + FN_OFF_RET_TYPE], TY_F64
     jne 1f
     mov edi, 0x2F00E400; call a64_emit32    # movi d0, #0

@@ -2713,7 +2713,7 @@ sema_cache_loop_len:
     CASE ebx, BUILTIN_REGEX_REPLACE_ALL, .Lsbr_str_3str
     CASE ebx, BUILTIN_REGEX_SPLIT, .Lsbr_vecstr_2str
     CASE ebx, BUILTIN_NET_SHUTDOWN, .Lsbn_posix_i64_2
-    CASE ebx, BUILTIN_OS_CPU_COUNT, .Lsbo_now_ms
+    CASE ebx, BUILTIN_OS_CPU_COUNT, .Lsbo_now_ms_posix
     CASE ebx, BUILTIN_OS_PLATFORM, .Lsbx_str_0
     CASE ebx, BUILTIN_OS_ARCH, .Lsbx_str_0
     CASE ebx, BUILTIN_OS_KILL, .Lsbn_posix_i64_2
@@ -2729,8 +2729,8 @@ sema_cache_loop_len:
     CASE ebx, BUILTIN_ENC_HEX_ENC, .Lsbj_str_1str
     CASE ebx, BUILTIN_ENC_HEX_DEC, .Lsbx_optstr_1str
     CASE ebx, BUILTIN_TIME_NOW_NS, .Lsbo_now_ms
-    CASE ebx, BUILTIN_TIME_UNIX_MS, .Lsbo_now_ms
-    CASE ebx, BUILTIN_TIME_UNIX_SEC, .Lsbo_now_ms
+    CASE ebx, BUILTIN_TIME_UNIX_MS, .Lsbo_now_ms_posix
+    CASE ebx, BUILTIN_TIME_UNIX_SEC, .Lsbo_now_ms_posix
     CASE ebx, BUILTIN_TIME_SLEEP_US, .Lsbo_exit
     CASE ebx, BUILTIN_RAND_SEED, .Lsbx_void_1i64
     CASE ebx, BUILTIN_RAND_U64, .Lsbx_u64_0

@@ -236,8 +236,6 @@
     lea rdi, [rip + .Lx64_net_cr]
     mov esi, .Lx64_net_cr_end - .Lx64_net_cr
     call emit_bytes
-    mov rdi, r12; call cg_set_loc
-    mov edi, 0x75; mov esi, TRAP_INDEX; call cg_emit_skip_trap  # jnz ok; else trap
     mov edi, HELPER_NET_COPY_BYTES; mov esi, HBIT2_NET_COPY_BYTES; call emit_call_helper2
     jmp .Lce_ret
 
@@ -454,7 +452,13 @@
     pop r12; pop rbx; ret
 .Lpub_vec_expr:
     call cg_emit_expr
-    jmp 2b
+    mov ecx, dword ptr [r12 + NODE_OFF_TYPE]
+    movzx edx, cl
+    cmp edx, TY_ARRAY_BASE; jb 2b
+    cmp edx, TY_ARRAY_BASE + 16; jae 2b
+    shr ecx, 16
+    mov r12d, ecx
+    jmp .Lpub_arr_push
 .Lpub_subslice:
     call cg_emit_subslice_push
     pop r12; pop rbx; ret
@@ -462,6 +466,7 @@
     shr ecx, 16
     mov r12d, ecx
     mov edi, ebx; call cg_get_var_loc; mov esi, eax; xor edi, edi; call cg_emit_lea_rbp
+.Lpub_arr_push:
     call emit_push_rax
     mov edi, 0xB8; call emit_u8; mov edi, r12d; call emit_u32
     call emit_push_rax
