@@ -15,7 +15,7 @@ PROGRAMS = ("string_lifetime", "string_scan", "reduction_order", "float_struct",
             "large_fixed_arrays", "radix_sort", "net_strings", "net_concurrent_recv", "slice_fold", "mask_width",
             "index_updates", "range_folds", "checked_loops", "ascii_case", "vec_append",
             "vec_sum", "vec_slice_args", "opt_edge_cases", "str_reclaim", "optional_length",
-            "borrowed_containers", "rand_reduction", "unsigned_math", "short_circuit",
+            "borrowed_containers", "rand_reduction", "unsigned_math", "short_circuit", "arm64_loop_alias",
             "expression_calls", "float_expressions", "contextual_names", "inline_alias",
             "inline_trailing_branch", "inline_budget",
             "template_strings", "struct_methods", "generics", "functional", "vec_opt_agg",
@@ -42,7 +42,7 @@ TRAPS = ("string_rebind", "overflow_parallel_prefix", "overflow_mod_prefix",
          "overflow_mem_add", "overflow_mem_address", "overflow_mem_value", "shift_assign_range",
          "index_str_hash_oob", "index_vec_horner_oob", "index_cond_swap_oob",
          "overflow_frame_product", "overflow_wide_multiplier", "shift_multiplier_range",
-         "inline_argument", "inline_order", "overflow_neg_literal")
+         "inline_argument", "inline_order", "overflow_neg_literal", "index_bsearch_same_bound")
 
 
 def check_new_project(luma, root):
