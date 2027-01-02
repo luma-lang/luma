@@ -92,6 +92,40 @@
     ud2
 .Lrt_str_alloc_end:
 
+# Freestanding kernel string arena allocator: static 1 MiB BSS slab only,
+# traps with ud2 if exhausted (zero syscalls, no HELPER_VEC_GROW dependency).
+.Lrt_str_alloc_kern_start:
+    add rdi, 15
+    jo .Lsak_bad
+    and rdi, -16
+    jle .Lsak_bad
+.Lsak_bss:
+    lea r8, [rip + 0]
+.Lsak_lock:
+    lock bts dword ptr [r8], 0
+    jnc .Lsak_have
+    pause
+    jmp .Lsak_lock
+.Lsak_have:
+    mov rax, qword ptr [r8 + 8]
+    test rax, rax
+    jnz .Lsak_space
+    lea rax, [r8 + 64]
+    mov qword ptr [r8 + 16], 0x100000 - 64
+.Lsak_space:
+    cmp rdi, qword ptr [r8 + 16]
+    jbe .Lsak_claim
+    mov dword ptr [r8], 0
+.Lsak_bad:
+    ud2
+.Lsak_claim:
+    sub qword ptr [r8 + 16], rdi
+    add rdi, rax
+    mov qword ptr [r8 + 8], rdi
+    mov dword ptr [r8], 0
+    ret
+.Lrt_str_alloc_kern_end:
+
 # O(1) 4-slot strlen cache prefix for x86_64 HELPER_STR_LEN (preserves rdi; clobbers rax, rcx)
 .Lx64_slen_cache_start:
 .Lxsc_bss:
@@ -245,15 +279,15 @@
     ret
 .Lne_add:
     mov r9d, 1                              # EPOLL_CTL_ADD
+    test ecx, ecx
+    jnz .Lne_ctl
+    mov ecx, 1                              # default EPOLLIN
     jmp .Lne_ctl
 .Lne_mod:
     mov r9d, 3                              # EPOLL_CTL_MOD
 .Lne_ctl:
     sub rsp, 16                             # Linux x86_64 packed epoll_event: [0..3]=u32 events, [4..11]=u64 data
-    test ecx, ecx
-    jnz 2f
-    mov ecx, 1                              # default EPOLLIN
-2:  mov dword ptr [rsp], ecx
+    mov dword ptr [rsp], ecx
     mov qword ptr [rsp + 4], rdx            # data.u64 = fd
     mov rdi, rsi                            # epfd
     mov esi, r9d                            # op
