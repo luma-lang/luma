@@ -1292,12 +1292,30 @@ a64_emit_async_thunk:
     mov qword ptr [rsp + 24], rax           # spill_bytes
     mov qword ptr [rsp + 32], 0             # sidx = 0
 
+    test dword ptr [r12 + FN_OFF_FLAGS], FLAG_FN_SRET
+    jnz .Laat_pro_sret
     WORD_PAIR 0xA9BF7BFD, 0x910003FD        # stp x29, x30, [sp, #-16]! ; mov x29, sp
     mov rax, qword ptr [rsp + 8]
     or rax, qword ptr [rsp + 16]
     jz .Laat_call
 
     mov edi, 0xAA0003E9; call a64_emit32    # mov x9, x0 (args_ptr)
+    jmp .Laat_spill_alloc
+.Laat_pro_sret:
+    WORDS
+    .long 0xA9BE7BFD                        # stp x29, x30, [sp, #-32]!
+    .long 0x910003FD                        # mov x29, sp
+    .long 0xA90153F3                        # stp x19, x20, [sp, #16]
+    .long 0xAA0003F4                        # mov x20, x0 (args_ptr)
+    WORDS_END
+    mov edi, dword ptr [r12 + FN_OFF_RET_TYPE]
+    call ty_agg_size
+    cmp eax, 16; jae 30f
+    mov eax, 16
+30: xor edi, edi; mov esi, eax; call a64_mov_imm64 # x0 = sret_size
+    mov edi, HELPER_STR_ALLOC; call a64_helper_direct
+    WORD_PAIR 0xAA0003F3, 0xAA1403E9        # mov x19, x0 (sret_ptr) ; mov x9, x20 (args_ptr)
+.Laat_spill_alloc:
     mov rax, qword ptr [rsp + 24]
     test rax, rax; jz .Laat_unpack
     cmp rax, 4095; ja 33f
@@ -1378,7 +1396,10 @@ a64_emit_async_thunk:
     jmp .Laat_ploop
 
 .Laat_call:
-    mov r8, qword ptr [rip + g_code_len]
+    test dword ptr [r12 + FN_OFF_FLAGS], FLAG_FN_SRET
+    jz 40f
+    mov edi, 0xAA1303E0; call a64_emit32    # mov x0, x19 (caller-surviving sret buffer)
+40: mov r8, qword ptr [rip + g_code_len]
     mov edi, 0x94000000                     # bl fn
     call a64_emit32
     mov edi, r8d
@@ -1393,11 +1414,22 @@ a64_emit_async_thunk:
 5:  mov edi, 9; mov rsi, rax; call a64_mov_imm64
     mov edi, 0x8B2963FF; call a64_emit32    # add sp, sp, x9
 .Laat_ret_fix:
+    test dword ptr [r12 + FN_OFF_FLAGS], FLAG_FN_SRET
+    jnz .Laat_epil_sret
     cmp dword ptr [r12 + FN_OFF_RET_TYPE], TY_F64
     jne .Laat_epil
     mov edi, 0x9E660000; call a64_emit32    # fmov x0, d0
 .Laat_epil:
     WORD_PAIR 0xA8C17BFD, 0xD65F03C0        # ldp x29, x30, [sp], #16 ; ret
+    jmp .Laat_done
+.Laat_epil_sret:
+    WORDS
+    .long 0xAA1303E0                        # mov x0, x19 (return sret_ptr)
+    .long 0xA94153F3                        # ldp x19, x20, [sp, #16]
+    .long 0xA8C27BFD                        # ldp x29, x30, [sp], #32
+    .long 0xD65F03C0                        # ret
+    WORDS_END
+.Laat_done:
     add rsp, 40
     pop r15; pop r14; pop r13; pop r12; pop rbx
     leave
