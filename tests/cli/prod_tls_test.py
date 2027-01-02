@@ -861,6 +861,101 @@ function main(): i64 {
 
 
 
+def test_tls_handle_kinds(td: str):
+    # GHSA-pc35-v4hg-2rpw: listener handles must be rejected by connection operations
+    # (never reading plaintext UDP packets or sending to a listening socket), and
+    # accept/dtlsAccept must reject connection handles and mismatched listener kinds.
+    tcp_port = 19512
+    dtls_port = 19522
+    tcpkind_src = f"""
+import * as tls from "tls";
+function main() {{
+    const l = tls.listen("127.0.0.1", {tcp_port}, "", "");
+    println(l);
+    println(tls.send(200, "abc"));
+    println(tls.recv(l, 10).len());
+    println(tls.send(l, "abc"));
+    println("end");
+    tls.close(l);
+}}
+"""
+    for flags in ([], ["--release", "--single-core"]):
+        out = build_and_run(td, "tls_tcpkind", tcpkind_src, flags=flags)
+        assert out == "1\n-1\n0\n-1\nend\n", (flags, out)
+
+    for i, flags in enumerate(([], ["--release", "--single-core"])):
+        dp = dtls_port + i
+        tp = tcp_port + i
+        kinds_lm = os.path.join(td, f"tls_kinds_{i}.lm")
+        kinds_bin = os.path.join(td, f"tls_kinds_{i}")
+        open(kinds_lm, "w").write(f"""
+import * as tls from "tls";
+import * as fs from "fs";
+function main(): i64 {{
+    const l = tls.listen("127.0.0.1", {tp}, "", "");
+    const dl = tls.dtlsListen("127.0.0.1", {dp}, "", "", 0xFEFD, 0xFEFD);
+    if (l < 0 || dl < 0) {{ println("LISTEN_ERR"); return 1; }}
+    println("ready");
+    const _ = fs.readLine();
+
+    let buf: u8[16] = [65; 16];
+    let out: u8[16] = [0; 16];
+    if (tls.recv(dl, 100).len() != 0) {{ println("DTLS_RECV_LEAK"); return 2; }}
+    if (tls.recv(dl, 100).len() != tls.recv(200, 100).len()) {{ println("DTLS_RECV_DIFF"); return 3; }}
+    if (tls.recvBytes(dl, out) != tls.recvBytes(200, out)) {{ println("DTLS_RECVB_DIFF"); return 4; }}
+    if (tls.send(dl, "abc") != tls.send(200, "abc")) {{ println("DTLS_SEND_DIFF"); return 5; }}
+    if (tls.sendBytes(dl, buf, 4) != tls.sendBytes(200, buf, 4)) {{ println("DTLS_SENDB_DIFF"); return 6; }}
+    if (tls.protocolVersion(dl) != -1 || tls.protocolVersion(dl) != tls.protocolVersion(200)) {{ println("DTLS_VER_DIFF"); return 7; }}
+
+    if (tls.recv(l, 100).len() != tls.recv(200, 100).len()) {{ println("TCP_RECV_DIFF"); return 8; }}
+    if (tls.recvBytes(l, out) != tls.recvBytes(200, out)) {{ println("TCP_RECVB_DIFF"); return 9; }}
+    if (tls.send(l, "abc") != tls.send(200, "abc")) {{ println("TCP_SEND_DIFF"); return 10; }}
+    if (tls.sendBytes(l, buf, 4) != tls.sendBytes(200, buf, 4)) {{ println("TCP_SENDB_DIFF"); return 11; }}
+    if (tls.protocolVersion(l) != -1 || tls.protocolVersion(l) != tls.protocolVersion(200)) {{ println("TCP_VER_DIFF"); return 12; }}
+
+    if (tls.dtlsAccept(l) != -1 || tls.accept(dl) != -1) {{ println("CROSS_ACCEPT"); return 13; }}
+    if (tls.close(l) != 0 || tls.close(dl) != 0) {{ println("CLOSE_ERR"); return 14; }}
+    if (tls.close(l) != -1 || tls.close(dl) != -1 || tls.close(200) != -1) {{ println("RECLOSE_ERR"); return 15; }}
+
+    // Boundary handles (signed/unsigned extremes and table edges) + stale closed handles
+    const imin: i64 = -9223372036854775807 - 1;
+    const imax: i64 = 9223372036854775807;
+    let bad: i64[9] = [imin, -1, 0, l, dl, 255, 256, 1000000, imax];
+    for (let k = 0; k < 9; k += 1) {{
+        const h = bad[k];
+        if (tls.send(h, "x") != -1 || tls.sendBytes(h, buf, 4) != -1) {{ println("BAD_SEND"); return 16; }}
+        if (tls.recv(h, 16).len() != 0 || tls.recvBytes(h, out) != -1) {{ println("BAD_RECV"); return 17; }}
+        if (tls.protocolVersion(h) != -1 || tls.accept(h) != -1 || tls.dtlsAccept(h) != -1) {{ println("BAD_OP"); return 18; }}
+        if (tls.close(h) != -1) {{ println("BAD_CLOSE"); return 19; }}
+    }}
+
+    // Reusing closed TCP listener slot 1 as DTLS listener must enforce new kind
+    const dl2 = tls.dtlsListen("127.0.0.1", {dp + 20}, "", "", 0xFEFD, 0xFEFD);
+    if (dl2 != 1 || tls.accept(dl2) != -1 || tls.send(dl2, "x") != -1 || tls.recv(dl2, 16).len() != 0) {{
+        println("REUSE_ERR");
+        return 20;
+    }}
+    if (tls.close(dl2) != 0 || tls.close(dl2) != -1) {{ println("REUSE_CLOSE"); return 21; }}
+    println("OK");
+    return 0;
+}}
+""")
+        subprocess.check_call([LUMA, "build", *flags, kinds_lm, "-o", kinds_bin], stdout=subprocess.DEVNULL)
+        p = subprocess.Popen(
+            [kinds_bin],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        ready = p.stdout.readline()
+        assert ready.strip() == "ready", (flags, ready)
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.sendto(bytes([23, 254, 253, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5]) + b"clear", ("127.0.0.1", dp))
+        s.close()
+        out, err = p.communicate(input="\n", timeout=10)
+        assert p.returncode == 0 and out.strip() == "OK", (flags, p.returncode, out, err)
+    print("[PASS] Phase 4: TLS/DTLS handle kind validation (listener vs connection isolation)")
+
+
+
 def main():
     with tempfile.TemporaryDirectory() as td:
         test_core_language(td)
@@ -868,6 +963,7 @@ def main():
         test_chacha_blocks(td)
         test_crc32_lengths(td)
         test_phase4_tls_9versions(td)
+        test_tls_handle_kinds(td)
         test_phase4_dtls_replay_window(td)
         test_phase4_tls_key_scrubbing(td)
 

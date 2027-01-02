@@ -3582,8 +3582,11 @@ tls_app_recv:
 .Lpe_op_tls_accept:
     bl pe_need_aes
     ldr x0, [x19, #0]
+    mov x1, #0x544D
     bl tls_get_obj
     cbz x0, .Lpe_ret_neg1
+    ldr x9, [x0, #24]
+    cbnz x9, .Lpe_ret_neg1
     mov x23, x0             // srv
     // TCP accept(srv->fd, NULL, NULL)
     ldr x0, [x23, #8]
@@ -3633,8 +3636,11 @@ tls_app_recv:
 .Lpe_op_dtls_accept:
     bl pe_need_aes
     ldr x0, [x19, #0]
+    mov x1, #0x544D
     bl tls_get_obj
     cbz x0, .Lpe_ret_neg1
+    ldr x9, [x0, #24]
+    cbz x9, .Lpe_ret_neg1
     mov x23, x0             // srv
     mov x0, #0x544C
     bl tls_alloc_obj
@@ -3709,6 +3715,7 @@ tls_app_recv:
 // Op 37: tls.send(conn, data: str) -> nsent
 .Lpe_op_tls_send:
     ldr x0, [x19, #0]
+    mov x1, #0x544C
     bl tls_get_obj
     cbz x0, .Lpe_ret_neg1
     mov x23, x0
@@ -3724,6 +3731,7 @@ tls_app_recv:
 // Op 38: tls.sendBytes(conn, buf: u8[], len: i64) -> nsent
 .Lpe_op_tls_send_bytes:
     ldr x0, [x19, #0]
+    mov x1, #0x544C
     bl tls_get_obj
     cbz x0, .Lpe_ret_neg1
     mov x23, x0
@@ -3739,6 +3747,7 @@ tls_app_recv:
 // Op 39: tls.recv(conn, maxLen: i64) -> str
 .Lpe_op_tls_recv:
     ldr x0, [x19, #0]
+    mov x1, #0x544C
     bl tls_get_obj
     cbz x0, .Lpe_tls_empty_str
     mov x23, x0
@@ -3768,6 +3777,7 @@ tls_app_recv:
 // Op 40: tls.recvBytes(conn, buf: u8[]) -> nread
 .Lpe_op_tls_recv_bytes:
     ldr x0, [x19, #0]
+    mov x1, #0x544C
     bl tls_get_obj
     cbz x0, .Lpe_ret_neg1
     ldr x1, [x19, #16]
@@ -3778,6 +3788,7 @@ tls_app_recv:
 // Op 41: tls.protocolVersion(conn) -> version (0x0002..0x0304 / 0xFEFF..0xFEFC)
 .Lpe_op_tls_version:
     ldr x0, [x19, #0]
+    mov x1, #0x544C
     bl tls_get_obj
     cbz x0, .Lpe_ret_neg1
     ldr x0, [x0, #48]
@@ -3787,6 +3798,7 @@ tls_app_recv:
 .Lpe_op_tls_close:
     ldr x24, [x19, #0]
     mov x0, x24
+    mov x1, #0
     bl tls_get_obj
     cbz x0, .Lpe_ret_neg1
     mov x23, x0
