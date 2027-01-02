@@ -11,6 +11,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 SUFFIX = ".exe" if os.name == "nt" else ""
 PROGRAMS = ("string_lifetime", "string_scan", "reduction_order", "float_struct", "math",
+            "enums_switch", "enum_match_payload",
             "large_fixed_arrays", "radix_sort", "net_strings", "net_concurrent_recv", "slice_fold", "mask_width",
             "index_updates", "range_folds", "checked_loops", "ascii_case", "vec_append",
             "vec_sum", "vec_slice_args", "opt_edge_cases", "str_reclaim", "optional_length",
@@ -229,6 +230,8 @@ def main():
             folder = "runtime" if trap else "run"
             if name in ("string_rewind", "index_string_rewind"):
                 folder = "fs/rewind"
+            elif name == "enum_match_payload":
+                folder = "regressions"
             src = ROOT / "tests" / folder / (name + ".lm")
             for release in (False, True):
                 flags = ["--release"] if release else []
