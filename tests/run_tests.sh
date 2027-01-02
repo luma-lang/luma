@@ -282,6 +282,11 @@ if python3 "$ROOT/tests/regressions/limits.py" "$LUMA"; then
 else
     fail "Very large and very deep programs"
 fi
+if python3 "$ROOT/tests/regressions/kernel_hosted_builtins.py" "$LUMA"; then
+    ok "linux-kernel rejects hosted prod_ext builtins with E0501 and emits zero syscalls"
+else
+    fail "linux-kernel hosted builtins / syscall check failed"
+fi
 if python3 "$ROOT/tests/fuzz/hostile.py" "$LUMA" --count 2000; then
     ok "Damaged source files never crash or hang the compiler"
 else
@@ -1835,6 +1840,13 @@ if command -v qemu-aarch64 >/dev/null 2>&1; then
         else
             fail "ARM64 inclusive vector sum at i64.MAX ($mode)"
         fi
+        recv_path="$ROOT/tests/run/net_concurrent_recv"
+        if "$LUMA" build --target linux-arm64 "${flags[@]}" "$recv_path.lm" -o "$TMP/a64_net_recv" >/dev/null &&
+           qemu-aarch64 "$TMP/a64_net_recv" | cmp - "$recv_path.out"; then
+            ok "ARM64 concurrent net.recv / net.udpRecv across 8 threads ($mode)"
+        else
+            fail "ARM64 concurrent net.recv / net.udpRecv across 8 threads ($mode)"
+        fi
     done
 
     # Verify ARM64 runtime traps (debug + --release + multi-file module path)
@@ -2143,6 +2155,12 @@ if command -v qemu-aarch64 >/dev/null 2>&1; then
         ok "--no-overflow-checks wraps overflow on qemu-aarch64 while bounds checks still trap (exit 101)"
     else
         fail "--no-overflow-checks arm64 mismatch: out=[$NO_OVF_A64_OUT] dw_rc=$DW_A64_RC"
+    fi
+
+    if python3 "$ROOT/tests/regressions/inline_budget.py" "$LUMA" linux-arm64 qemu-aarch64; then
+        ok "Nested inlining preserves registers across the inline budget boundary on qemu-aarch64"
+    else
+        fail "Nested inlining lost values across the inline budget boundary on qemu-aarch64"
     fi
 
     "$LUMA" build --target linux-arm64 "$ROOT/tests/run/floats.lm" -o "$TMP/floats_a64" >/dev/null
@@ -3659,6 +3677,12 @@ if python3 -B "$ROOT/tests/cli/arm64_strings.py" "$LUMA"; then
     ok "ARM64 string hash overflow, wrapping and index checks"
 else
     fail "ARM64 string optimizations"
+fi
+
+if python3 -B "$ROOT/tests/cli/arm64_range_bce.py" "$LUMA"; then
+    ok "ARM64 range loop bounds-check elimination for const vs let counters"
+else
+    fail "ARM64 range loop bounds-check elimination"
 fi
 
 if python3 -B "$ROOT/tests/cli/file_results.py" "$LUMA"; then

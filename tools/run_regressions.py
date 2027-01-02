@@ -11,11 +11,12 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 SUFFIX = ".exe" if os.name == "nt" else ""
 PROGRAMS = ("string_lifetime", "string_scan", "reduction_order", "float_struct", "math",
-            "large_fixed_arrays", "radix_sort", "net_strings", "slice_fold", "mask_width",
+            "large_fixed_arrays", "radix_sort", "net_strings", "net_concurrent_recv", "slice_fold", "mask_width",
             "index_updates", "range_folds", "checked_loops", "ascii_case", "vec_append",
             "vec_sum", "vec_slice_args", "opt_edge_cases", "str_reclaim", "optional_length",
             "borrowed_containers", "rand_reduction", "unsigned_math", "short_circuit",
-            "expression_calls", "float_expressions", "contextual_names", "inline_alias", "inline_budget",
+            "expression_calls", "float_expressions", "contextual_names", "inline_alias",
+            "inline_trailing_branch", "inline_budget",
             "template_strings", "struct_methods", "generics", "functional", "vec_opt_agg",
             "memory_intrinsics", "frame_copy", "shift_assign", "frame_operands", "signed_constants",
             "mut_struct_fields", "nested_structs", "early_continue", "string_mutation", "string_rewind",
@@ -27,6 +28,8 @@ TRAPS = ("string_rebind", "overflow_parallel_prefix", "overflow_mod_prefix",
          "index_local_string", "index_string_range", "index_string_alias",
          "index_string_rewind", "index_string_saved_len", "index_byte_continue", "overflow_spilled_count",
          "index_slice_offset", "index_slice_inclusive", "index_slice_other", "index_slice_counter",
+         "index_array_counter_write", "index_array_counter_read",
+         "index_array_counter_rev", "index_array_counter_offset",
          "index_str_range_copy", "index_str_range_end", "index_str_range_equal",
          "index_vec_rhs", "index_vec_slice", "overflow_shift_product", "overflow_decimal", "overflow_adjusted_rhs",
          "index_vec_sum", "index_vec_store", "overflow_vec_sum", "overflow_vec_sum32", "overflow_vec_append",
@@ -97,6 +100,14 @@ def main():
                                check=True, timeout=90)
                 passed += 1
                 print("PASS build output aliases")
+                subprocess.run([sys.executable, ROOT / "tests/regressions/kernel_hosted_builtins.py", build[0]],
+                               check=True, timeout=90)
+                passed += 1
+                print("PASS linux-kernel hosted builtins and zero-syscall check")
+                subprocess.run([sys.executable, ROOT / "tests/regressions/inline_budget.py", build[0]],
+                               check=True, timeout=90)
+                passed += 1
+                print("PASS nested inline budget register preservation")
                 subprocess.run([sys.executable, ROOT / "tests/cli/packages.py", build[0]],
                                check=True, timeout=90)
                 passed += 1
