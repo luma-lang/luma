@@ -1564,7 +1564,7 @@ function findStructTok(ir: i64[], mem: u8[], tok: i64): i64 {
 }
 
 function findField(ir: i64[], mem: u8[], sidLen: i64, pos: i64): i64 {
-    const sid = (sidLen >> 16) & 255;
+    const sid = (sidLen >> 16) & 32767;
     const len = sidLen & 65535;
     const sb = STRUCT_BASE(ir) + sid * 4;
     const first = ir[sb + 2];
@@ -1999,6 +1999,28 @@ function recordWrite(ir: i64[], mem: u8[], t: i64, actual: i64, line: i64) {
     else { emitIR(ir, OP_MEM_WRITE(), valueSize(ir, t), 0); }
 }
 
+function markStructField(ir: i64[], seen: u8[], index: i64, fields: i64, line: i64): bool {
+    if (index < 0 || index >= fields || index >= 32768) {
+        compilerLimit(ir, "struct literal fields");
+        return false;
+    }
+    const mask = 1 << (index & 7);
+    const prior = seen[index >> 3] as i64;
+    if ((prior & mask) != 0) {
+        reportErr(ir, "E0401", "duplicate struct field", "provide every field once", line);
+        return false;
+    }
+    seen[index >> 3] = (prior | mask) as u8;
+    return true;
+}
+
+function finishStructLiteral(ir: i64[], count: i64, fields: i64) {
+    if (ir[ST_ERR_CNT()] == 0 && (count != fields || peekK(ir) != TK_RBRACE())) {
+        reportErr(ir, "E0401", "incomplete struct literal", "provide every field once", peekLine(ir));
+    }
+    if (peekK(ir) == TK_RBRACE()) { adv(ir); }
+}
+
 function recordLiteral(ir: i64[], mem: u8[], t: i64): i64 {
     const base = recordStorage(ir, t);
     adv(ir);
@@ -2009,17 +2031,10 @@ function recordLiteral(ir: i64[], mem: u8[], t: i64): i64 {
     while (peekK(ir) != TK_RBRACE() && peekK(ir) != TK_EOF() && ir[ST_ERR_CNT()] == 0) {
         const line = peekLine(ir);
         const index = findField(ir, mem, ((t - TY_STRUCT_BASE()) << 16) | peekLen(ir), peekPos(ir));
-        if (index >= 0) {
-            const mask = 1 << (index & 7);
-            const prior = seen[index >> 3] as i64;
-            if ((prior & mask) != 0) {
-                reportErr(ir, "E0401", "duplicate struct field", "provide every field once", line);
-                break;
-            }
-            seen[index >> 3] = (prior | mask) as u8;
-        }
+        if (index >= 0 && !markStructField(ir, seen, index, fields, line)) { break; }
         emitIR(ir, OP_LEA_SLOT(), base, 0);
         const field = fieldAddress(ir, mem, t);
+        if (ir[ST_ERR_CNT()] != 0) { break; }
         if (peekK(ir) != TK_COLON()) {
             reportErr(ir, "E0002", "expected ':' in struct literal", "supply a field value", line);
             break;
@@ -2028,15 +2043,13 @@ function recordLiteral(ir: i64[], mem: u8[], t: i64): i64 {
         let actual = TY_VOID();
         if (callable(field) || optional(field)) { actual = typedExpr(ir, mem, field); }
         else { actual = parseExpr(ir, mem); }
+        if (ir[ST_ERR_CNT()] != 0) { break; }
         recordWrite(ir, mem, field, actual, line);
         count += 1;
         if (peekK(ir) != TK_COMMA() && peekK(ir) != TK_SEMI()) { break; }
         adv(ir);
     }
-    if (count != fields || peekK(ir) != TK_RBRACE()) {
-        reportErr(ir, "E0401", "incomplete struct literal", "provide every field once", peekLine(ir));
-    }
-    if (peekK(ir) == TK_RBRACE()) { adv(ir); }
+    finishStructLiteral(ir, count, fields);
     emitIR(ir, OP_LEA_SLOT(), base, 0);
     return t;
 }
@@ -4774,36 +4787,62 @@ function parseNetEndian(ir: i64[], mem: u8[], fnPos: i64, fnLen: i64): i64 {
         emitIR(ir, OP_STORE(), src + 3, 0);
         expectTok(ir, mem, TK_RPAREN(), "error[E0002]: expected ')' after copy arguments");
         if (ir[ST_ERR_CNT()] != 0) {
-            if (isCopy == 2) { return TY_INT(); }
-            return TY_VOID();
+            return TY_INT();
         }
-        // Bounds checks: len >= 0, dstOff >= 0, srcOff >= 0, dstOff + len <= dstLen, srcOff + len <= srcLen
-        const lTrap = newLabel(ir);
-        const lOk = newLabel(ir);
-        emitIR(ir, OP_LOAD(), src + 3, 0); emitIR(ir, OP_PUSH_INT(), 0, 0); emitIR(ir, OP_LT(), 0, 0);
-        emitIR(ir, OP_NOT(), 0, 0); emitIR(ir, OP_JZ(), lTrap, 0);
-        emitIR(ir, OP_LOAD(), dst + 2, 0); emitIR(ir, OP_PUSH_INT(), 0, 0); emitIR(ir, OP_LT(), 0, 0);
-        emitIR(ir, OP_NOT(), 0, 0); emitIR(ir, OP_JZ(), lTrap, 0);
-        emitIR(ir, OP_LOAD(), src + 2, 0); emitIR(ir, OP_PUSH_INT(), 0, 0); emitIR(ir, OP_LT(), 0, 0);
-        emitIR(ir, OP_NOT(), 0, 0); emitIR(ir, OP_JZ(), lTrap, 0);
-        emitIR(ir, OP_LOAD(), dst + 1, 0); emitIR(ir, OP_LOAD(), src + 3, 0); emitIR(ir, OP_LT(), 0, 0);
-        emitIR(ir, OP_NOT(), 0, 0); emitIR(ir, OP_JZ(), lTrap, 0);
-        emitIR(ir, OP_LOAD(), src + 1, 0); emitIR(ir, OP_LOAD(), src + 3, 0); emitIR(ir, OP_LT(), 0, 0);
-        emitIR(ir, OP_NOT(), 0, 0); emitIR(ir, OP_JZ(), lTrap, 0);
-        emitIR(ir, OP_LOAD(), dst + 2, 0); emitIR(ir, OP_LOAD(), dst + 1, 0); emitIR(ir, OP_LOAD(), src + 3, 0);
-        emitIR(ir, OP_SUB(), 0, 0); emitIR(ir, OP_GT(), 0, 0); emitIR(ir, OP_NOT(), 0, 0); emitIR(ir, OP_JZ(), lTrap, 0);
-        emitIR(ir, OP_LOAD(), src + 2, 0); emitIR(ir, OP_LOAD(), src + 1, 0); emitIR(ir, OP_LOAD(), src + 3, 0);
-        emitIR(ir, OP_SUB(), 0, 0); emitIR(ir, OP_GT(), 0, 0); emitIR(ir, OP_NOT(), 0, 0); emitIR(ir, OP_JZ(), lTrap, 0);
-        emitIR(ir, OP_JMP(), lOk, 0);
-        emitIR(ir, OP_LABEL(), lTrap, 0);
-        emitIR(ir, OP_TRAP(), 0, 0);
-        emitIR(ir, OP_LABEL(), lOk, 0);
-        // Memmove direction: if srcPtr + srcOff < dstPtr + dstOff (unsigned), copy backwards.
-        const idx = allocSlots(ir, 1);
+        // Epic #65 contract (no trap):
+        // - copyRange: negative dstOff, srcOff, or len -> return -1;
+        //   out-of-range offsets or len == 0 -> return dstOff;
+        //   otherwise clamp copied = min(len, dstLen - dstOff, srcLen - srcOff),
+        //   copy overlap-safely, and return dstOff + copied.
+        // - copyBytes: dstOff < 0 || dstOff >= dstLen || len <= 0 || srcLen <= 0 -> return dstOff;
+        //   otherwise clamp copied = min(len, dstLen - dstOff, srcLen),
+        //   copy overlap-safely, and return dstOff + copied.
+        const work = allocSlots(ir, 3);
+        const ret = work;
+        const idx = work + 1;
+        const avail = work + 2;
+        const lNeg = newLabel(ir);
+        const lSkipDst = newLabel(ir);
+        const lSkipSrc = newLabel(ir);
         const lFwd = newLabel(ir);
         const lFwdTop = newLabel(ir);
         const lBwdTop = newLabel(ir);
         const lDone = newLabel(ir);
+        emitIR(ir, OP_LOAD(), dst + 2, 0);
+        emitIR(ir, OP_STORE(), ret, 0);
+        if (isCopy == 2) {
+            emitIR(ir, OP_LOAD(), dst + 2, 0); emitIR(ir, OP_PUSH_INT(), 0, 0); emitIR(ir, OP_GE(), 0, 0);
+            emitIR(ir, OP_JZ(), lNeg, 0);
+            emitIR(ir, OP_LOAD(), src + 2, 0); emitIR(ir, OP_PUSH_INT(), 0, 0); emitIR(ir, OP_GE(), 0, 0);
+            emitIR(ir, OP_JZ(), lNeg, 0);
+            emitIR(ir, OP_LOAD(), src + 3, 0); emitIR(ir, OP_PUSH_INT(), 0, 0); emitIR(ir, OP_GE(), 0, 0);
+            emitIR(ir, OP_JZ(), lNeg, 0);
+        } else {
+            emitIR(ir, OP_LOAD(), dst + 2, 0); emitIR(ir, OP_PUSH_INT(), 0, 0); emitIR(ir, OP_GE(), 0, 0);
+            emitIR(ir, OP_JZ(), lDone, 0);
+        }
+        emitIR(ir, OP_LOAD(), src + 3, 0); emitIR(ir, OP_PUSH_INT(), 0, 0); emitIR(ir, OP_GT(), 0, 0);
+        emitIR(ir, OP_JZ(), lDone, 0);
+        emitIR(ir, OP_LOAD(), dst + 2, 0); emitIR(ir, OP_LOAD(), dst + 1, 0); emitIR(ir, OP_LT(), 0, 0);
+        emitIR(ir, OP_JZ(), lDone, 0);
+        emitIR(ir, OP_LOAD(), src + 2, 0); emitIR(ir, OP_LOAD(), src + 1, 0); emitIR(ir, OP_LT(), 0, 0);
+        emitIR(ir, OP_JZ(), lDone, 0);
+        // Clamp len to dstLen - dstOff and srcLen - srcOff.
+        emitIR(ir, OP_LOAD(), dst + 1, 0); emitIR(ir, OP_LOAD(), dst + 2, 0); emitIR(ir, OP_SUB(), 0, 0);
+        emitIR(ir, OP_STORE(), avail, 0);
+        emitIR(ir, OP_LOAD(), avail, 0); emitIR(ir, OP_LOAD(), src + 3, 0); emitIR(ir, OP_LT(), 0, 0);
+        emitIR(ir, OP_JZ(), lSkipDst, 0);
+        emitIR(ir, OP_LOAD(), avail, 0); emitIR(ir, OP_STORE(), src + 3, 0);
+        emitIR(ir, OP_LABEL(), lSkipDst, 0);
+        emitIR(ir, OP_LOAD(), src + 1, 0); emitIR(ir, OP_LOAD(), src + 2, 0); emitIR(ir, OP_SUB(), 0, 0);
+        emitIR(ir, OP_STORE(), avail, 0);
+        emitIR(ir, OP_LOAD(), avail, 0); emitIR(ir, OP_LOAD(), src + 3, 0); emitIR(ir, OP_LT(), 0, 0);
+        emitIR(ir, OP_JZ(), lSkipSrc, 0);
+        emitIR(ir, OP_LOAD(), avail, 0); emitIR(ir, OP_STORE(), src + 3, 0);
+        emitIR(ir, OP_LABEL(), lSkipSrc, 0);
+        emitIR(ir, OP_LOAD(), dst + 2, 0); emitIR(ir, OP_LOAD(), src + 3, 0); emitIR(ir, OP_ADD(), 0, 0);
+        emitIR(ir, OP_STORE(), ret, 0);
+        // Memmove direction: if srcPtr + srcOff < dstPtr + dstOff (unsigned), copy backwards.
         emitIR(ir, OP_LOAD(), src, 0); emitIR(ir, OP_LOAD(), src + 2, 0); emitIR(ir, OP_ADD(), 0, 0);
         emitIR(ir, OP_LOAD(), dst, 0); emitIR(ir, OP_LOAD(), dst + 2, 0); emitIR(ir, OP_ADD(), 0, 0);
         emitIR(ir, OP_LT(), 1, 0);
@@ -4835,12 +4874,14 @@ function parseNetEndian(ir: i64[], mem: u8[], fnPos: i64, fnLen: i64): i64 {
         emitIR(ir, OP_LOAD(), idx, 0); emitIR(ir, OP_PUSH_INT(), 1, 0); emitIR(ir, OP_ADD(), 0, 0);
         emitIR(ir, OP_STORE(), idx, 0);
         emitIR(ir, OP_JMP(), lFwdTop, 0);
-        emitIR(ir, OP_LABEL(), lDone, 0);
         if (isCopy == 2) {
-            emitIR(ir, OP_LOAD(), src + 3, 0);
-            return TY_INT();
+            emitIR(ir, OP_LABEL(), lNeg, 0);
+            emitIR(ir, OP_PUSH_INT(), -1, 0);
+            emitIR(ir, OP_STORE(), ret, 0);
         }
-        return TY_VOID();
+        emitIR(ir, OP_LABEL(), lDone, 0);
+        emitIR(ir, OP_LOAD(), ret, 0);
+        return TY_INT();
     }
 
     let spec = TY_U8() | 256;
@@ -8448,26 +8489,31 @@ function parseStructInit(ir: i64[], mem: u8[], sb: i64, stid: i64) {
         emitIR(ir, OP_PUSH_INT(), 0, 0);
         emitIR(ir, OP_STORE(), baseSlot + f, 0);
     }
+    let seen: u8[4096] = [0; 4096];
+    let count = 0;
     expectTok(ir, mem, TK_LBRACE(), "error[E0002]: expected '{' in struct literal");
     while (peekK(ir) != TK_RBRACE() && peekK(ir) != TK_EOF() && ir[ST_ERR_CNT()] == 0) {
         const fp = peekPos(ir); const fl = peekLen(ir); const fln = peekLine(ir);
         adv(ir);
-        expectTok(ir, mem, TK_COLON(), "error[E0002]: expected ':' in struct literal");
         const fidx = findField(ir, mem, (stid << 16) | (fl & 65535), fp);
-        parseExpr(ir, mem);
         if (fidx < 0) {
             reportErr(ir, "E0301", "unknown field in struct literal", "check struct field names", fln);
-            emitIR(ir, OP_POP(), 0, 0);
-        } else {
-            emitIR(ir, OP_STORE(), baseSlot + fidx, 0);
-        }
-        if (peekK(ir) == TK_COMMA() || peekK(ir) == TK_SEMI()) { adv(ir); }
-        else if (peekK(ir) != TK_RBRACE()) {
-            reportSyntax(ir, mem, peekPos(ir), "error[E0002]: expected ',' or '}' in struct literal");
             break;
         }
+        if (!markStructField(ir, seen, fidx, nFields, fln)) { break; }
+        if (peekK(ir) != TK_COLON()) {
+            reportErr(ir, "E0002", "expected ':' in struct literal", "supply a field value", fln);
+            break;
+        }
+        adv(ir);
+        parseExpr(ir, mem);
+        if (ir[ST_ERR_CNT()] != 0) { break; }
+        emitIR(ir, OP_STORE(), baseSlot + fidx, 0);
+        count += 1;
+        if (peekK(ir) != TK_COMMA() && peekK(ir) != TK_SEMI()) { break; }
+        adv(ir);
     }
-    expectTok(ir, mem, TK_RBRACE(), "error[E0002]: expected '}' at end of struct literal");
+    finishStructLiteral(ir, count, nFields);
 }
 
 function ownVector(ir: i64[], sb: i64, elem: i64, slot: i64) {
@@ -9003,7 +9049,8 @@ function safeLambdaBody(ir: i64[], fid: i64, allowCall: bool): bool {
 // pointers, and reject all forms of pointer publication. Stores to older slots
 // must target a known scalar variable.
 function armTextBody(ir: i64[], start: i64, first: i64, cond: i64) {
-    if ((ir[ST_TARGET()] != TGT_LINUX_A64() && ir[ST_TARGET()] != TGT_MACOS_A64()) || ir[ST_LOOP_DEP()] != 1) { return; }
+    if ((ir[ST_TARGET()] != TGT_LINUX_A64() && ir[ST_TARGET()] != TGT_MACOS_A64()) || ir[ST_LOOP_DEP()] != 1 ||
+        (ir[ST_NEED_EXTRA()] & TEXT_MAY_ESCAPE()) != 0) { return; }
     const end = ir[ST_IR_CNT()];
     if (end + 3 >= IR_MAX(ir) || ir[ST_LBL_CNT()] >= LBL_MAX(ir)) { return; }
     let alloc = false;
@@ -9588,10 +9635,32 @@ function parseStmtOpt(ir: i64[], mem: u8[], needSemi: bool) {
                 return;
             }
             // C-style `for (let i[:T] = init; cond; step)`
-            if (peekK(ir) == TK_COLON()) { parseTypeSpec(ir, mem); }
+            let varTy = TY_VOID();
+            if (peekK(ir) == TK_COLON()) { varTy = parseTypeSpec(ir, mem) & 255; }
             expectTok(ir, mem, TK_ASSIGN(), "error[E0002]: expected '=' in for loop initializer");
-            parseExpr(ir, mem);
-            const sid = addSymFull(ir, vp, vl, (TY_INT() << 5) | isMut, vln);
+            const initLine = peekLine(ir);
+            let initTy = TY_VOID();
+            if (varTy != TY_VOID()) {
+                initTy = scalarExpr(ir, mem, varTy);
+                if (isIntTy(varTy) && isIntTy(initTy) && ir[ST_IR_CNT()] > 0) {
+                    const literal = IR_BASE(ir) + (ir[ST_IR_CNT()] - 1) * 3;
+                    if (ir[literal] == OP_PUSH_INT() && ir[literal + 2] == 1 && !literalFits(ir[literal + 1], initTy, varTy)) {
+                        reportErr(ir, "E0402", "integer literal does not fit in the expected type", "use a wider type", initLine);
+                    }
+                }
+                let coerced = initTy;
+                if (ir[ST_ERR_CNT()] == 0 && !isFloatTy(varTy)) {
+                    coerced = coerceOptional(ir, mem, varTy, initTy, initLine);
+                }
+                if (ir[ST_ERR_CNT()] == 0 && varTy != coerced && !(varTy == TY_OPT_STR() && initTy == TY_STR()) && !(isIntTy(varTy) && isIntTy(initTy))) {
+                    reportAtHelp(ir, mem, vp, "error[E0401]: type mismatch in variable initialization",
+                        "align variable type annotation and initializer value");
+                }
+            } else {
+                initTy = parseExpr(ir, mem);
+                varTy = initTy;
+            }
+            const sid = addSymFull(ir, vp, vl, (varTy << 5) | isMut, vln);
             emitIR(ir, OP_STORE(), ir[SYM_BASE(ir) + sid * 8 + 4], 0);
             expectTok(ir, mem, TK_SEMI(), "error[E0002]: expected ';' after for loop initializer");
         } else if (peekK(ir) != TK_SEMI()) {

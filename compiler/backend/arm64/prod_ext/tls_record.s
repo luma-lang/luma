@@ -60,7 +60,7 @@ tls_free_obj:
     cbz x9, 1f
     mov x0, x9
     mov w1, #0
-    mov x2, #36864
+    mov x2, #TLS_OBJ_SIZE
     b pe_memset
 1:  ret
 
@@ -805,13 +805,10 @@ tls_check_write_seq:
 8:  mov x0, #-1
     ret
 
-// tls_dtls_replay_check(x0=conn, x1=epoch_seq64) -> x0=1 ok, 0 reject (H10: RFC 6347 §4.1.2.6)
+// tls_dtls_replay_check(x0=conn, x1=epoch_seq64) -> x0=1 ok, 0 reject (H10/GHSA-h7q7-g2xq-m8g7: RFC 6347 §4.1.2.6)
 tls_dtls_replay_check:
     lsr x9, x1, #48                     // epoch
     and x10, x1, #0xFFFFFFFFFFFF        // seq48
-    mov x11, #0xFFFFFFFFFFFF
-    cmp x10, x11
-    b.hs 8f                             // reject 48-bit wrap
     ldr x12, [x0, #TLS_READ_EPOCH]
     cmp x9, x12
     b.ne 8f                             // wrong epoch
@@ -1662,7 +1659,7 @@ tls_recv_record:
     mov x0, x23
     mov x1, x13
     bl tls_dtls_replay_check
-    cbz x0, .Lrr_err_mac
+    cbz x0, .Lrr_again      // RFC 6347 §4.1.2.6 / GHSA-h7q7-g2xq-m8g7: silently discard replay/wrong-epoch
     ldr x13, [sp, #168]
     sub x11, x27, #16
 1:  ldr x14, [x23, #TLS_READ_IV]
@@ -1758,7 +1755,7 @@ tls_recv_record:
     mov x0, x23
     mov x1, x13
     bl tls_dtls_replay_check
-    cbz x0, .Lrr_err_mac
+    cbz x0, .Lrr_again      // RFC 6347 §4.1.2.6 / GHSA-h7q7-g2xq-m8g7: silently discard replay/wrong-epoch
     ldr x13, [sp, #168]
     sub x11, x27, #24
 1:  ldr w14, [x23, #TLS_READ_IV]
@@ -1823,7 +1820,7 @@ tls_recv_record:
     mov x0, x23
     mov x1, x13
     bl tls_dtls_replay_check
-    cbz x0, .Lrr_err_mac
+    cbz x0, .Lrr_again      // RFC 6347 §4.1.2.6 / GHSA-h7q7-g2xq-m8g7: silently discard replay/wrong-epoch
     ldr x13, [sp, #168]
 1:  str x13, [sp, #128]
     ldr x9, [x23, #TLS_NEG_VER]

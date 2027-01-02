@@ -263,7 +263,7 @@ xtls_send_alert:
     .byte 0xC2,0xA2,0x11,0x16,0x7A,0xBB,0x8C,0x5E,0x07,0x9E,0x09,0xE2,0xC8,0xA8,0x33,0x9C
 .Lx_x25519_g9:   .byte 9,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0
 .Lxext_groups:   .byte 0x00,0x0A, 0x00,0x06, 0x00,0x04, 0x00,0x1D, 0x00,0x17
-.Lxext_sigalgs:  .byte 0x00,0x0D, 0x00,0x0A, 0x00,0x08, 0x08,0x07, 0x04,0x03, 0x08,0x04, 0x04,0x01
+.Lxext_sigalgs:  .byte 0x00,0x0D, 0x00,0x06, 0x00,0x04, 0x08,0x07, 0x04,0x03
 .Lxext_ecpf:     .byte 0x00,0x0B, 0x00,0x02, 0x01,0x00
 .p2align 4
 .Lxtls_p256_g:
@@ -650,6 +650,8 @@ xtls_hs_ssl2_server:
 .Lxoid_ecdsa_sha256_8:  .byte 0x2A,0x86,0x48,0xCE,0x3D,0x04,0x03,0x02
 .Lxoid_san_3:           .byte 0x55,0x1D,0x11
 .Lxoid_bc_3:            .byte 0x55,0x1D,0x13
+.Lxoid_ku_3:            .byte 0x55,0x1D,0x0F
+.Lxoid_eku_3:           .byte 0x55,0x1D,0x25
 .Lxoid_cn_3:            .byte 0x55,0x04,0x03
 .Lxstr_proc_environ:    .asciz "/proc/self/environ"
 .Lxstr_env_luma_ca:     .ascii "LUMA_TLS_CA_FILE="
@@ -675,11 +677,15 @@ xtls_der_tlv:
     test r10d, r10d; jz 8f
     cmp r10d, 3; ja 8f
     lea r11, [rdi + r10]; cmp r11, rsi; ja 8f
+    cmp byte ptr [rdi], 0; je 8f                    # DER: reject non-minimal leading 0x00 length byte
+    mov r11d, r10d                                  # save nbytes
     xor edx, edx
 2:  shl rdx, 8
     movzx eax, byte ptr [rdi]; inc rdi
     or rdx, rax
     dec r10d; jnz 2b
+    cmp r11d, 1; jne 3f
+    cmp rdx, 128; jb 8f                             # DER: reject non-minimal 1-byte long-form length < 128
 3:  mov r11, rsi; sub r11, rdi                      # remaining
     cmp rdx, r11; ja 8f
     mov rcx, rdi                                    # val_ptr
@@ -692,21 +698,41 @@ xtls_der_tlv:
 xtls_dns_match:
     test rsi, rsi; jz 8f
     test rcx, rcx; jz 8f
-    cmp rsi, rcx; jne 2f
+    # Check wildcard prefix "*.x.y" (plen >= 5) BEFORE exact-length match
+    cmp rsi, 5; jb 10f
+    cmp byte ptr [rdi+0], '*'; jne 10f
+    cmp byte ptr [rdi+1], '.'; je 2f
+10: # Exact case-insensitive match (reject any '*' in pattern)
+    cmp rsi, rcx; jne 8f
     xor r8d, r8d
 1:  cmp r8, rsi; jae 7f
     movzx eax, byte ptr [rdi + r8]
+    cmp eax, '*'; je 8f
     movzx r9d, byte ptr [rdx + r8]
     lea r10d, [eax - 'A']; cmp r10d, 25; ja 11f; or eax, 0x20
 11: lea r10d, [r9d - 'A']; cmp r10d, 25; ja 12f; or r9d, 0x20
 12: cmp eax, r9d; jne 8f
     inc r8; jmp 1b
-2:  cmp rsi, 3; jb 8f
-    cmp byte ptr [rdi+0], '*'; jne 8f
-    cmp byte ptr [rdi+1], '.'; jne 8f
+2:  # Wildcard *.suffix: validate pat[2..plen-1] has >=1 '.', no leading/trailing/consecutive '.', no '*'
+    mov r8d, 2                                      # j = 2
+    xor r9d, r9d                                    # has_dot = 0
+    mov r10d, '.'                                   # prev = '.'
+21: cmp r8, rsi; jae 23f
+    movzx eax, byte ptr [rdi + r8]
+    cmp eax, '*'; je 8f
+    cmp eax, '.'; jne 22f
+    cmp r10d, '.'; je 8f
+    mov r9d, 1
+22: mov r10d, eax
+    inc r8; jmp 21b
+23: test r9d, r9d; jz 8f
+    cmp r10d, '.'; je 8f
+    # Find first '.' in host (single non-empty label, no '*')
     xor r8d, r8d
 3:  cmp r8, rcx; jae 8f
-    cmp byte ptr [rdx + r8], '.'; je 4f
+    movzx eax, byte ptr [rdx + r8]
+    cmp eax, '.'; je 4f
+    cmp eax, '*'; je 8f
     inc r8; jmp 3b
 4:  test r8, r8; jz 8f
     mov r9, rcx; sub r9, r8                         # host suffix len
@@ -717,11 +743,9 @@ xtls_dns_match:
     movzx eax, byte ptr [rdi + r11 + 1]
     lea r9, [r8 + r11]
     movzx r9d, byte ptr [rdx + r9]
-    push rcx
     lea ecx, [eax - 'A']; cmp ecx, 25; ja 51f; or eax, 0x20
 51: lea ecx, [r9d - 'A']; cmp ecx, 25; ja 52f; or r9d, 0x20
-52: pop rcx
-    cmp eax, r9d; jne 8f
+52: cmp eax, r9d; jne 8f
     inc r11; jmp 5b
 7:  mov eax, 1; ret
 8:  xor eax, eax; ret
@@ -1003,34 +1027,53 @@ xtls_parse_x509:
     mov rdi, rcx; lea rsi, [rcx + rdx]; call xtls_der_tlv
     cmp rax, 0x30; jne .Lxpx_fail
     mov rbx, rcx; lea r12, [rcx + rdx]
+    mov qword ptr [rsp+56], 0                       # seen_flags (bit0=SAN, bit1=BC)
 .Lxpx_ext_lp:
     cmp rbx, r12; jae .Lxpx_ok
     mov rdi, rbx; mov rsi, r12; call xtls_der_tlv
     cmp rax, 0x30; jne .Lxpx_fail
     mov rbx, r8
-    mov qword ptr [rsp+112], rcx                    # ext_cur
     lea rax, [rcx + rdx]; mov qword ptr [rsp+120], rax  # ext_end
+    # 1. extnID (OID 0x06)
     mov rdi, rcx; mov rsi, rax; call xtls_der_tlv
-    cmp rax, 0x06; jne .Lxpx_ext_lp
-    cmp rdx, 3; jne .Lxpx_ext_lp
+    cmp rax, 0x06; jne .Lxpx_fail
+    mov qword ptr [rsp+64], rcx                     # oid_ptr
+    mov qword ptr [rsp+72], rdx                     # oid_len
     mov qword ptr [rsp+112], r8                     # after extnID
-    mov qword ptr [rsp+80], rcx                     # save oid ptr
-    mov rdi, rcx; lea rsi, [rip + .Lxoid_san_3]; mov edx, 3; call xpe_ct_memcmp
-    test eax, eax; jnz .Lxpx_chk_bc
-    mov rdi, qword ptr [rsp+112]; mov rsi, qword ptr [rsp+120]; call xtls_der_tlv
-    cmp rax, 0x01; jne 31f
+    # 2. Optional critical BOOLEAN (0x01) + mandatory extnValue OCTET STRING (0x04)
+    mov qword ptr [rsp+80], 0                       # is_crit = 0
     mov rdi, r8; mov rsi, qword ptr [rsp+120]; call xtls_der_tlv
+    cmp rax, 0x01; jne 31f
+    cmp rdx, 1; jne .Lxpx_fail                      # DER BOOLEAN must be 1 byte
+    movzx eax, byte ptr [rcx]
+    test eax, eax; jz 30f
+    cmp eax, 0xFF; jne .Lxpx_fail                   # DER BOOLEAN value must be 0x00 or 0xFF
+    mov qword ptr [rsp+80], 1                       # is_crit = 1
+30: mov rdi, r8; mov rsi, qword ptr [rsp+120]; call xtls_der_tlv
 31: cmp rax, 0x04; jne .Lxpx_fail
+    cmp r8, qword ptr [rsp+120]; jne .Lxpx_fail     # no trailing bytes in Extension SEQUENCE
+    mov qword ptr [rsp+88], rcx                     # ext_val_ptr
+    mov qword ptr [rsp+96], rdx                     # ext_val_len
+    # 3. Dispatch recognized OIDs (all 3 bytes: SAN, BasicConstraints, KeyUsage, ExtendedKeyUsage)
+    cmp qword ptr [rsp+72], 3; jne .Lxpx_ext_unknown
+    # SAN (2.5.29.17)
+    mov rdi, qword ptr [rsp+64]; lea rsi, [rip + .Lxoid_san_3]; mov edx, 3; call xpe_ct_memcmp
+    test eax, eax; jnz .Lxpx_chk_bc
+    test qword ptr [rsp+56], 1; jnz .Lxpx_fail      # reject duplicate SAN
+    or qword ptr [rsp+56], 1
+    mov rcx, qword ptr [rsp+88]
+    mov rdx, qword ptr [rsp+96]
     mov qword ptr [r14+112], rcx
     lea rax, [rcx + rdx]; mov qword ptr [r14+120], rax
     jmp .Lxpx_ext_lp
 .Lxpx_chk_bc:
-    mov rdi, qword ptr [rsp+80]; lea rsi, [rip + .Lxoid_bc_3]; mov edx, 3; call xpe_ct_memcmp
-    test eax, eax; jnz .Lxpx_ext_lp
-    mov rdi, qword ptr [rsp+112]; mov rsi, qword ptr [rsp+120]; call xtls_der_tlv
-    cmp rax, 0x01; jne 32f
-    mov rdi, r8; mov rsi, qword ptr [rsp+120]; call xtls_der_tlv
-32: cmp rax, 0x04; jne .Lxpx_fail
+    # BasicConstraints (2.5.29.19)
+    mov rdi, qword ptr [rsp+64]; lea rsi, [rip + .Lxoid_bc_3]; mov edx, 3; call xpe_ct_memcmp
+    test eax, eax; jnz .Lxpx_chk_ku
+    test qword ptr [rsp+56], 2; jnz .Lxpx_fail      # reject duplicate BasicConstraints
+    or qword ptr [rsp+56], 2
+    mov rcx, qword ptr [rsp+88]
+    mov rdx, qword ptr [rsp+96]
     mov rdi, rcx; lea rsi, [rcx + rdx]; call xtls_der_tlv
     cmp rax, 0x30; jne .Lxpx_fail
     lea rax, [rcx + rdx]; mov qword ptr [rsp+120], rax # bc_end
@@ -1053,6 +1096,17 @@ xtls_parse_x509:
     or rax, r10
     inc r9; jmp 33b
 34: mov qword ptr [r14+136], rax
+    jmp .Lxpx_ext_lp
+.Lxpx_chk_ku:
+    # KeyUsage (2.5.29.15) — recognized, allowed to be critical
+    mov rdi, qword ptr [rsp+64]; lea rsi, [rip + .Lxoid_ku_3]; mov edx, 3; call xpe_ct_memcmp
+    test eax, eax; jz .Lxpx_ext_lp
+    # ExtendedKeyUsage (2.5.29.37) — recognized, allowed to be critical
+    mov rdi, qword ptr [rsp+64]; lea rsi, [rip + .Lxoid_eku_3]; mov edx, 3; call xpe_ct_memcmp
+    test eax, eax; jz .Lxpx_ext_lp
+.Lxpx_ext_unknown:
+    # Unrecognized extension: reject if critical == TRUE
+    cmp qword ptr [rsp+80], 0; jne .Lxpx_fail
     jmp .Lxpx_ext_lp
 
 .Lxpx_ok:
@@ -1079,27 +1133,23 @@ xtls_check_leaf_identity:
     test r8, r8; jnz .Lxcli_ip
     test rdx, rdx; jz .Lxcli_ok                     # neither IP nor DNS host -> ok
 
-    # DNS hostname check: SAN dNSName (0x82) first, CN fallback only if no dNSName present
+    # DNS hostname check: if SAN extension is present (san_ptr != 0), NEVER fall back to CN (RFC 6125/9525)
     mov rax, qword ptr [rsp+0]
     mov rdi, qword ptr [rax+112]                    # san_ptr
     test rdi, rdi; jz .Lxcli_cn
     mov rsi, qword ptr [rax+120]; call xtls_der_tlv
-    cmp rax, 0x30; jne .Lxcli_cn
+    cmp rax, 0x30; jne .Lxcli_fail
     mov rbx, rcx; lea r12, [rcx + rdx]
-    xor r14d, r14d                                  # has_dns_san
 .Lxcli_dns_lp:
-    cmp rbx, r12; jae .Lxcli_dns_done
+    cmp rbx, r12; jae .Lxcli_fail
     mov rdi, rbx; mov rsi, r12; call xtls_der_tlv
-    test rax, rax; js .Lxcli_dns_done
+    test rax, rax; js .Lxcli_fail
     mov rbx, r8
     cmp rax, 0x82; jne .Lxcli_dns_lp
-    mov r14d, 1
     mov rdi, rcx; mov rsi, rdx; mov rdx, qword ptr [rsp+8]; mov rcx, qword ptr [rsp+16]
     call xtls_dns_match
     test eax, eax; jnz .Lxcli_ok
     jmp .Lxcli_dns_lp
-.Lxcli_dns_done:
-    test r14d, r14d; jnz .Lxcli_fail
 
 .Lxcli_cn:
     mov rax, qword ptr [rsp+0]
@@ -1818,8 +1868,8 @@ xtls_handshake_client:
 
 138: mov qword ptr [rsp+520], rcx; lea rdi, [r12+rcx]; lea rsi, [rip+.Lxext_groups]; mov edx, 10; call xpe_memcpy
     mov rcx, qword ptr [rsp+520]; add rcx, 10
-    mov qword ptr [rsp+520], rcx; lea rdi, [r12+rcx]; lea rsi, [rip+.Lxext_sigalgs]; mov edx, 14; call xpe_memcpy
-    mov rcx, qword ptr [rsp+520]; add rcx, 14
+    mov qword ptr [rsp+520], rcx; lea rdi, [r12+rcx]; lea rsi, [rip+.Lxext_sigalgs]; mov edx, 10; call xpe_memcpy
+    mov rcx, qword ptr [rsp+520]; add rcx, 10
     mov qword ptr [rsp+520], rcx; lea rdi, [r12+rcx]; lea rsi, [rip+.Lxext_ecpf]; mov edx, 6; call xpe_memcpy
     mov rcx, qword ptr [rsp+520]; add rcx, 6
     mov rax, qword ptr [rbx+40]
@@ -1890,7 +1940,9 @@ xtls_handshake_client:
     mov rdi, rbx; mov rsi, r12; mov edx, 65536; mov ecx, 1; call xtls_recv_hs
     test rax, rax; js .Lxhc_alert
     cmp rdx, 3; jne .Lxhc_got_sh                    # HelloVerifyRequest!
+    cmp rax, 3; jb .Lxhc_dec_err
     movzx ecx, byte ptr [r12+2]; cmp ecx, 32; ja .Lxhc_dec_err
+    lea r8, [rcx + 3]; cmp r8, rax; ja .Lxhc_dec_err
     mov qword ptr [rsp+232], rcx
     lea rdi, [rsp+200]; lea rsi, [r12+3]; mov rdx, rcx; call xpe_memcpy
     jmp .Lxhc_send_ch

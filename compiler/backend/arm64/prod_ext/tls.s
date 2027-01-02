@@ -2021,6 +2021,8 @@ tls_sign_server_msg:
 .Loid_ecdsa_sha256_8:  .byte 0x2A,0x86,0x48,0xCE,0x3D,0x04,0x03,0x02
 .Loid_san_3:           .byte 0x55,0x1D,0x11
 .Loid_bc_3:            .byte 0x55,0x1D,0x13
+.Loid_ku_3:            .byte 0x55,0x1D,0x0F
+.Loid_eku_3:           .byte 0x55,0x1D,0x25
 .Loid_cn_3:            .byte 0x55,0x04,0x03
 .Lstr_proc_environ:    .asciz "/proc/self/environ"
 .Lstr_env_luma_ca:     .ascii "LUMA_TLS_CA_FILE="
@@ -2053,11 +2055,18 @@ tls_der_tlv:
     add x6, x0, x5
     cmp x6, x1
     b.hi 8f
+    ldrb w7, [x0]
+    cbz w7, 8f                      // DER: reject non-minimal leading 0x00 length byte
+    mov w6, w5                      // save nbytes
     mov x2, #0
 2:  ldrb w7, [x0], #1
     orr x2, x7, x2, lsl #8
     subs w5, w5, #1
     b.ne 2b
+    cmp w6, #1
+    b.ne 3f
+    cmp x2, #128
+    b.lo 8f                         // DER: reject non-minimal 1-byte long-form length < 128
 3:  sub x6, x1, x0                  // remaining
     cmp x2, x6
     b.hi 8f
@@ -2075,13 +2084,24 @@ tls_der_tlv:
 tls_dns_match:
     cbz x1, 8f
     cbz x3, 8f
-    // Exact case-insensitive match
+    // Check wildcard prefix "*.x.y" (plen >= 5) BEFORE exact-length match
+    cmp x1, #5
+    b.lo 10f
+    ldrb w5, [x0, #0]
+    cmp w5, #'*'
+    b.ne 10f
+    ldrb w5, [x0, #1]
+    cmp w5, #'.'
+    b.eq 2f
+10: // Exact case-insensitive match (reject any '*' in pattern)
     cmp x1, x3
-    b.ne 2f
+    b.ne 8f
     mov x4, #0
 1:  cmp x4, x1
     b.hs 7f
     ldrb w5, [x0, x4]
+    cmp w5, #'*'
+    b.eq 8f
     ldrb w6, [x2, x4]
     sub w7, w5, #'A'
     cmp w7, #25
@@ -2095,22 +2115,35 @@ tls_dns_match:
     b.ne 8f
     add x4, x4, #1
     b 1b
-2:  // Wildcard *.suffix match (single left-most label only)
-    cmp x1, #3
-    b.lo 8f
-    ldrb w5, [x0, #0]
+2:  // Wildcard *.suffix: validate pat[2..plen-1] has >=1 '.', no leading/trailing/consecutive '.', no '*'
+    mov x4, #2                      // j = 2
+    mov w8, #0                      // has_dot = 0
+    mov w9, #'.'                    // prev = '.'
+21: cmp x4, x1
+    b.hs 23f
+    ldrb w5, [x0, x4]
     cmp w5, #'*'
-    b.ne 8f
-    ldrb w5, [x0, #1]
+    b.eq 8f
     cmp w5, #'.'
-    b.ne 8f
-    // Find first '.' in host
+    b.ne 22f
+    cmp w9, #'.'
+    b.eq 8f
+    mov w8, #1
+22: mov w9, w5
+    add x4, x4, #1
+    b 21b
+23: cbz w8, 8f
+    cmp w9, #'.'
+    b.eq 8f
+    // Find first '.' in host (single non-empty label, no '*')
     mov x4, #0
 3:  cmp x4, x3
     b.hs 8f
     ldrb w5, [x2, x4]
     cmp w5, #'.'
     b.eq 4f
+    cmp w5, #'*'
+    b.eq 8f
     add x4, x4, #1
     b 3b
 4:  cbz x4, 8f                      // must have non-empty label before '.'
@@ -2621,6 +2654,7 @@ tls_parse_x509:
     b.ne .Lpx_fail
     mov x23, x1                     // exts_cur
     add x24, x1, x2                 // exts_end
+    str xzr, [sp, #120]             // seen_flags = 0 (bit0=SAN, bit1=BC)
 .Lpx_ext_lp:
     cmp x23, x24
     b.hs .Lpx_ok
@@ -2632,53 +2666,74 @@ tls_parse_x509:
     mov x23, x3
     mov x25, x1                     // ext_cur
     add x26, x1, x2                 // ext_end
+    // 1. extnID (OID 0x06)
     mov x0, x25
     mov x1, x26
     bl tls_der_tlv
     cmp x0, #0x06
-    b.ne .Lpx_ext_lp
-    cmp x2, #3
-    b.ne .Lpx_ext_lp
-    mov x25, x3                     // after extnID
+    b.ne .Lpx_fail
     mov x27, x1                     // oid_ptr
-    mov x0, x27
-    adr x1, .Loid_san_3
-    mov x2, #3
-    bl pe_ct_memcmp
-    cbnz x0, .Lpx_chk_bc
+    str x2, [sp, #128]              // oid_len
+    mov x25, x3                     // after extnID
+    // 2. Optional critical BOOLEAN (0x01) + mandatory extnValue OCTET STRING (0x04)
+    str xzr, [sp, #136]             // is_crit = 0
     mov x0, x25
     mov x1, x26
     bl tls_der_tlv
     cmp x0, #0x01
     b.ne 31f
-    mov x0, x3
+    cmp x2, #1
+    b.ne .Lpx_fail                  // DER BOOLEAN must be 1 byte
+    ldrb w9, [x1, #0]
+    cbz w9, 30f
+    cmp w9, #0xFF
+    b.ne .Lpx_fail                  // DER BOOLEAN value must be 0x00 or 0xFF
+    mov x9, #1
+    str x9, [sp, #136]              // is_crit = 1
+30: mov x0, x3
     mov x1, x26
     bl tls_der_tlv
 31: cmp x0, #0x04
     b.ne .Lpx_fail
+    cmp x3, x26
+    b.ne .Lpx_fail                  // no trailing bytes in Extension SEQUENCE
+    str x1, [sp, #144]              // ext_val_ptr
+    str x2, [sp, #152]              // ext_val_len
+    // 3. Dispatch recognized OIDs (all 3 bytes: SAN, BasicConstraints, KeyUsage, ExtendedKeyUsage)
+    ldr x9, [sp, #128]
+    cmp x9, #3
+    b.ne .Lpx_ext_unknown
+    // SAN (2.5.29.17)
+    mov x0, x27
+    adr x1, .Loid_san_3
+    mov x2, #3
+    bl pe_ct_memcmp
+    cbnz x0, .Lpx_chk_bc
+    ldr x9, [sp, #120]
+    tbnz x9, #0, .Lpx_fail          // reject duplicate SAN
+    orr x9, x9, #1
+    str x9, [sp, #120]
+    ldr x1, [sp, #144]
+    ldr x2, [sp, #152]
     str x1, [x28, #112]
     add x9, x1, x2
     str x9, [x28, #120]
     b .Lpx_ext_lp
 
 .Lpx_chk_bc:
+    // BasicConstraints (2.5.29.19)
     mov x0, x27
     adr x1, .Loid_bc_3
     mov x2, #3
     bl pe_ct_memcmp
-    cbnz x0, .Lpx_ext_lp
-    mov x0, x25
-    mov x1, x26
-    bl tls_der_tlv
-    cmp x0, #0x01
-    b.ne 32f
-    mov x0, x3
-    mov x1, x26
-    bl tls_der_tlv
-32: cmp x0, #0x04
-    b.ne .Lpx_fail
-    mov x0, x1
-    add x1, x1, x2
+    cbnz x0, .Lpx_chk_ku
+    ldr x9, [sp, #120]
+    tbnz x9, #1, .Lpx_fail          // reject duplicate BasicConstraints
+    orr x9, x9, #2
+    str x9, [sp, #120]
+    ldr x0, [sp, #144]
+    ldr x2, [sp, #152]
+    add x1, x0, x2
     bl tls_der_tlv
     cmp x0, #0x30
     b.ne .Lpx_fail
@@ -2719,6 +2774,26 @@ tls_parse_x509:
 34: str x9, [x28, #136]
     b .Lpx_ext_lp
 
+.Lpx_chk_ku:
+    // KeyUsage (2.5.29.15) — recognized, allowed to be critical
+    mov x0, x27
+    adr x1, .Loid_ku_3
+    mov x2, #3
+    bl pe_ct_memcmp
+    cbz x0, .Lpx_ext_lp
+    // ExtendedKeyUsage (2.5.29.37) — recognized, allowed to be critical
+    mov x0, x27
+    adr x1, .Loid_eku_3
+    mov x2, #3
+    bl pe_ct_memcmp
+    cbz x0, .Lpx_ext_lp
+
+.Lpx_ext_unknown:
+    // Unrecognized extension: reject if critical == TRUE
+    ldr x9, [sp, #136]
+    cbnz x9, .Lpx_fail
+    b .Lpx_ext_lp
+
 .Lpx_ok:
     mov x0, #0
     b .Lpx_ret
@@ -2751,7 +2826,7 @@ tls_check_leaf_identity:
     cbnz x4, .Lcli_ip
     cbz x2, .Lcli_ok
 
-    // DNS hostname check: SAN dNSName (0x82) first, CN fallback only if no dNSName
+    // DNS hostname check: if SAN extension is present (san_ptr != 0), NEVER fall back to CN (RFC 6125/9525)
     ldr x9, [sp, #64]
     ldr x25, [x9, #112]             // san_ptr
     cbz x25, .Lcli_cn
@@ -2760,22 +2835,20 @@ tls_check_leaf_identity:
     mov x1, x26
     bl tls_der_tlv
     cmp x0, #0x30
-    b.ne .Lcli_cn
+    b.ne .Lcli_fail
     mov x25, x1
     add x26, x1, x2
-    mov x27, #0                     // has_dns_san
 .Lcli_dns_lp:
     cmp x25, x26
-    b.hs .Lcli_dns_done
+    b.hs .Lcli_fail
     mov x0, x25
     mov x1, x26
     bl tls_der_tlv
     cmp x0, #0
-    b.lt .Lcli_dns_done
+    b.lt .Lcli_fail
     mov x25, x3
     cmp x0, #0x82
     b.ne .Lcli_dns_lp
-    mov x27, #1
     mov x0, x1
     mov x1, x2
     ldr x2, [sp, #72]
@@ -2783,8 +2856,6 @@ tls_check_leaf_identity:
     bl tls_dns_match
     cbnz x0, .Lcli_ok
     b .Lcli_dns_lp
-.Lcli_dns_done:
-    cbnz x27, .Lcli_fail
 
 .Lcli_cn:
     ldr x9, [sp, #64]
@@ -4010,13 +4081,13 @@ tls_handshake_client:
     ldr x11, [sp], #16
     add x25, x25, x11
 
-138: // Ext 0x000A (groups, 10B) + 0x000D (sigalgs, 14B) + 0x000B (ecpf, 6B)
-    // + 0x0017 (extended_master_secret, 4B #683) + 0xFF01 (renegotiation_info, 5B #153) = 39B
+138: // Ext 0x000A (groups, 10B) + 0x000D (sigalgs, 10B) + 0x000B (ecpf, 6B)
+    // + 0x0017 (extended_master_secret, 4B #683) + 0xFF01 (renegotiation_info, 5B #153) = 35B
     adr x1, .Lext_common
     add x0, x24, x25
-    mov x2, #39
+    mov x2, #35
     bl pe_memcpy
-    add x25, x25, #39
+    add x25, x25, #35
 
     // Ext 0x002B: supported_versions (#152 — emit ALL allowed versions in [min_ver..max_ver]!)
     ldr x9, [x23, #TLS_MAX_VER]
@@ -4162,6 +4233,9 @@ tls_handshake_client:
     b.lo .Lhc_err_dec
     ldrb w11, [x24, #2]
     cmp w11, #32
+    b.hi .Lhc_err_dec
+    add x12, x11, #3
+    cmp x12, x0
     b.hi .Lhc_err_dec
     str x11, [sp, #336]
     add x0, sp, #304
@@ -4923,8 +4997,8 @@ tls_handshake_client:
 .Lext_common:
     // 0x000A supported_groups (10B): X25519, P-256
     .byte 0x00,0x0A, 0x00,0x06, 0x00,0x04, 0x00,0x1D, 0x00,0x17
-    // 0x000D signature_algorithms (14B): Ed25519, ECDSA-P256-SHA256, RSA-PSS-SHA256, RSA-PKCS1-SHA256
-    .byte 0x00,0x0D, 0x00,0x0A, 0x00,0x08, 0x08,0x07, 0x04,0x03, 0x08,0x04, 0x04,0x01
+    // 0x000D signature_algorithms (10B): Ed25519, ECDSA-P256-SHA256
+    .byte 0x00,0x0D, 0x00,0x06, 0x00,0x04, 0x08,0x07, 0x04,0x03
     // 0x000B ec_point_formats (6B): uncompressed
     .byte 0x00,0x0B, 0x00,0x02, 0x01,0x00
     // 0x0017 extended_master_secret (4B) (#683)

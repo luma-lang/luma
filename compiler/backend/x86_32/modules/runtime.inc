@@ -469,6 +469,12 @@ x32_emit_runtime_helpers:
     # Windows x86 PE32 CreateProcessA(NULL, "cmd.exe /c "+cmd, ...)
     # Frame: [ebp-68]=STARTUPINFOA(68B), [ebp-84]=PROCESS_INFO(16B), [ebp-88]=code, [ebp-600]=cmdline(512B)
     mov edi, 0x81E58955; call x32_u32; mov edi, 0x260EC; call x32_u32; mov edi, 0x57565300; call x32_u32; mov edi, 0xC389; call x32_u16  # ebx = cmd
+    # Reject cmd_len > 500 ("cmd.exe /c " is 11B + cmd + NUL <= 512B buffer)
+    mov edi, 0xC031FC; call x32_u24                  # cld ; xor eax, eax
+    mov edi, 0xDF89; call x32_u16                    # mov edi, ebx
+    mov edi, 1; mov esi, 501; call x32_emit_mov_imm  # mov ecx, 501
+    mov edi, 0xAEF2; call x32_u16                    # repne scasb
+    mov edi, 0x85; call x32_emit_jcc_ph; push rax    # jne err (len > 500)
     # Zero [ebp-88..ebp)
     mov edi, 0xA87D8D; call x32_u24  # lea edi, [ebp-88]
     mov edi, 1; mov esi, 22; call x32_emit_mov_imm
@@ -503,6 +509,7 @@ x32_emit_runtime_helpers:
     mov edi, 0xA8458B; call x32_u24  # eax = code
     call x32_emit_jmp_ph; mov r14, rax
     mov edi, r13d; mov rsi, qword ptr [rip + g_code_len]; call x32_patch_rel32
+    pop rdi; mov rsi, qword ptr [rip + g_code_len]; call x32_patch_rel32
     xor edi, edi; mov esi, -1; call x32_emit_mov_imm
     mov edi, r14d; mov rsi, qword ptr [rip + g_code_len]; call x32_patch_rel32
     mov edi, 0xC95B5E5F; call x32_u32; mov edi, 0xC3; call x32_u8

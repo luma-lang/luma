@@ -155,12 +155,9 @@ import { join, basename, dirname, ext } from "path";
 - `"sync"` (Linux, FreeBSD, macOS, and Windows x86_64/ARM64): `spawn(workerFn, arg: i64): i64` (compile-time checked `(i64) -> i64` OS thread; returns `0` if thread creation fails; every non-zero handle must be joined with `join(handle)` to reclaim thread resources), `join(handle: i64): i64`, `atomicNew(init: i64): i64`, `atomicLoad(a): i64`, `atomicStore(a, val)`, `atomicAdd(a, delta): i64`, `atomicCas(a, expected, desired): bool`, `atomicFree(a)`, `mutexNew(): i64`, `mutexLock(m)`, `mutexUnlock(m)`, `mutexFree(m)`, `chanNew(cap: i64): i64`, `chanSend(ch, val): bool`, `chanRecv(ch): i64?`, `chanClose(ch)`, `chanFree(ch)`.
 - `"path"`: `join(a: str, b: str): str`, `basename(p: str): str`, `dirname(p: str): str`, `ext(p: str): str`. Operations follow Node `path.posix` semantics: `dirname` strips trailing slashes and returns everything before the last remaining `/` (or `"."` if none, `"/"` for root), preserving internal repeated slashes rather than collapsing them as POSIX `dirname` does (for example, `path.dirname("a//b")` -> `"a/"`, `path.dirname("a///b")` -> `"a//"`, `path.dirname("/usr//lib")` -> `"/usr/"`, `path.dirname("///a")` -> `"//"`). `basename` strips trailing slashes and returns the final component; `ext` returns the suffix from the last `.` in the basename (excluding leading `.` dotfiles and `".."`); `join(a, b)` joins two POSIX segments with `"/"` (returning `b` when `b` starts with `"/"` or `a` is empty, returning `a` when `b` is empty, and stripping redundant trailing slashes from `a`).
 
-On `main`, `os.fork(): i64` creates a child process on Linux, macOS, and
-FreeBSD for x86_64 and ARM64 (targets `x86_64`, `obj`, `linux-arm64`,
-`macos-x86_64`, `macos-arm64`, `freebsd-x86_64`, and `freebsd-arm64`).
-The parent gets the child's process ID and the child gets zero. A negative
-result means the call failed and no child was created. Fork before starting
-threads. Other targets report `E0501`.
+On `main`, `os.fork(): i64` creates a child process on Linux (`x86_64`, `obj`, `linux-arm64`), macOS (`macos-x86_64`, `macos-arm64`), and FreeBSD (`freebsd-x86_64`, `freebsd-arm64`). The parent gets the child's process ID and the
+child gets zero. A negative result means the call failed and no child
+was created. Fork before starting threads. Other targets report `E0501`.
 The [HTTP worker example](../../../examples/http_fast/main.lm) opens a
 single listener before forking so the workers can share it.
 
@@ -301,7 +298,7 @@ updates. Always check the read result. Separate calls to `fs.fileSize` and
 
 ## File I/O on x86_64
 
-For incremental binary I/O, use persistent handles:
+For incremental binary I/O on Linux x86_64 (`x86_64`, `obj`) and FreeBSD x86_64 (`freebsd-x86_64`), use persistent handles:
 `fs.openRead(path)`, `fs.openWrite(path)` (create/truncate),
 `fs.openAppend(path)`, `fs.read(fd, buf, offset, count)`,
 `fs.write(fd, buf, offset, count)` and `fs.close(fd)`. The full compiler

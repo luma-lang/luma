@@ -583,17 +583,33 @@ a32_emit_stmt:
     cmp qword ptr [rsp], 0; je 9f
     mov edi, HELPER_STR_SCOPE; call a32_emit_bl_helper
 9:
+    mov r15, -1
     mov edi, ebx; call a32_is_64; test eax, eax; jnz 13f
     mov edi, dword ptr [r12 + NODE_OFF_SYM]; xor esi, esi; call a32_load_var
-    mov edi, 0xE2800001; call a32_emit32            # add r0, r0, #1
+    cmp dword ptr [r12 + NODE_OFF_EXTRA], 0; je 15f
+    mov rax, qword ptr [r12 + NODE_OFF_D]; shr rax, 32
+    mov edi, eax; mov esi, 1; call a32_load_var
+    mov edi, 0xE1500001; call a32_word_b_eq         # cmp r0, r1 ; beq exit
+    mov r15, rax
+15: mov edi, 0xE2800001; call a32_emit32            # add r0, r0, #1
     mov edi, dword ptr [r12 + NODE_OFF_SYM]; xor esi, esi; call a32_store_var
     jmp 14f
 13: mov edi, dword ptr [r12 + NODE_OFF_SYM]; xor esi, esi; mov edx, 1; call a32_load_var64
-    WORD_PAIR 0xE2900001, 0xE2A11000  # adds r0, r0, #1 ; adc r1, r1, #0
+    cmp dword ptr [r12 + NODE_OFF_EXTRA], 0; je 16f
+    mov rax, qword ptr [r12 + NODE_OFF_D]; shr rax, 32
+    mov edi, eax; mov esi, 2; mov edx, 3; call a32_load_var64
+    WORD_PAIR 0xE1500002, 0x01510003                # cmp r0, r2 ; cmpeq r1, r3
+    mov edi, CC_EQ; call a32_emit_b_ph; mov r15, rax
+16: WORD_PAIR 0xE2900001, 0xE2A11000  # adds r0, r0, #1 ; adc r1, r1, #0
     mov edi, dword ptr [r12 + NODE_OFF_SYM]; xor esi, esi; mov edx, 1; call a32_store_var64
 14: call a32_b_al
     call a32_patch_b_r13
-    mov r15, qword ptr [rip + g_code_len]
+    mov rax, qword ptr [rip + g_code_len]
+    cmp r15, -1; je 17f
+    push rax
+    mov edi, r15d; mov esi, eax; call a32_patch_b
+    pop rax
+17: mov r15, rax
     mov edi, r14d; mov esi, r15d; call a32_patch_b
     mov rdi, r15; call a32_patch_breaks
     pop rdi; call a32_end_strings

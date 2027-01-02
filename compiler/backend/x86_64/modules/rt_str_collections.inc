@@ -1019,12 +1019,12 @@
     mov qword ptr [r12 + 16], rax
 .endm
 
-# Shared 64-shard recycled mapping cache lookup for Linux (0), macOS (1), and Windows (2) x86_64 (#175, #176).
+# Shared 64-shard recycled mapping cache lookup for Linux (0), macOS/FreeBSD (1), and Windows (2) x86_64 (#175, #176).
 # 128B BSS header layout:
 #   Cache line 0: +0 table_ptr (8 KiB page pair of 64 x 128B shards, read-only after lock-free CAS init)
 #   Cache line 1: +64 glob_lock (u32), +72 xfer_ptr, +80 xfer_size, +88 large_ptr (Linux), +96 large_size (Linux)
 # Each 128B shard (own 128B cache-line pair): +0 lock (u32), +8 total_bytes, +16/+32/+48 3 x {ptr, size}.
-.macro X64_VEC_CACHE_LOOKUP os_kind, vcache_lbl, alloc_lbl, have_mem_lbl, hdr_size
+.macro X64_VEC_CACHE_LOOKUP os_kind, vcache_lbl, alloc_lbl, have_mem_lbl, hdr_size, sys_mmap=0x020000C5, sys_munmap=0x02000049
 .if \os_kind != 0
     cmp r14, 262144
     ja \alloc_lbl
@@ -1161,7 +1161,7 @@
     mov r10d, 0x1002
     mov r8, -1
     xor r9d, r9d
-    mov eax, 0x020000C5                     # macOS SYS_mmap
+    mov eax, \sys_mmap                      # macOS/FreeBSD SYS_mmap
     syscall
     jc \alloc_lbl
     test rax, rax
@@ -1173,7 +1173,7 @@
     mov r15, rax
     mov rdi, r11
     mov esi, 8192
-    mov eax, 0x02000049                     # macOS SYS_munmap
+    mov eax, \sys_munmap                    # macOS/FreeBSD SYS_munmap
     syscall
     mov r11, r15
 .else
@@ -1347,8 +1347,10 @@
 8:  ud2                                     # invalid capacity or allocation failure
 .Llin_vec_grow_end:
 
-# __rt_vec_grow(rdi=&vec, rsi=min_cap, rdx=elem_size) on macOS x86_64
-.Lmac_vec_grow_start:
+# __rt_vec_grow(rdi=&vec, rsi=min_cap, rdx=elem_size) and __rt_vec_free(rdi=&vec)
+# Shared 64-shard recycled mapping cache (<= 256 KiB per slot, <= 512 KiB per shard) for macOS & FreeBSD x86_64 (#175, #176).
+.macro X64_BSD_VEC_HELPERS pfx, sys_mmap, sys_munmap
+.L\pfx\()_vec_grow_start:
     cmp qword ptr [rdi + 16], rsi
     jae 9f
     push rbx
@@ -1360,25 +1362,25 @@
     mov r13, rdx
     X64_VEC_CALC_BYTES 16, 8f
     mov r14, rax
-    X64_VEC_CACHE_LOOKUP 1, .Lmvg_vcache, .Lmvg_alloc, .Lmvg_have_mem, 16
-.Lmvg_alloc:
+    X64_VEC_CACHE_LOOKUP 1, .L\pfx\()_vg_vcache, .L\pfx\()_vg_alloc, .L\pfx\()_vg_have_mem, 16, \sys_mmap, \sys_munmap
+.L\pfx\()_vg_alloc:
     xor edi, edi
     mov rsi, r14
-    mov edx, 3
+    mov edx, 3                              # PROT_READ | PROT_WRITE
     mov r10d, 0x1002                        # MAP_PRIVATE | MAP_ANON
     mov r8, -1
     xor r9d, r9d
-    mov eax, 0x020000C5                     # macOS mmap
+    mov eax, \sys_mmap
     syscall
     jc 8f
     test rax, rax
     jle 8f
-.Lmvg_have_mem:
+.L\pfx\()_vg_have_mem:
     X64_VEC_INIT_COPY 16, 2f
     mov rdi, qword ptr [r12]
     sub rdi, 16
     mov rsi, qword ptr [rdi]
-    mov eax, 0x02000049                     # macOS munmap
+    mov eax, \sys_munmap
     syscall
 2:  X64_VEC_FINISH 16
     pop r15
@@ -1388,9 +1390,31 @@
     pop rbx
 9:  ret
 8:  ud2                                     # invalid capacity or allocation failure
-.Lmac_vec_grow_end:
+.L\pfx\()_vec_grow_end:
 
-# __rt_vec_grow(rdi=&vec, rsi=min_cap, rdx=elem_size) on Windows x86_64
+.L\pfx\()_vec_free_start:
+    mov rsi, qword ptr [rdi]
+    test rsi, rsi
+    jz 1f
+    mov qword ptr [rdi], 0
+    mov qword ptr [rdi + 8], 0
+    mov qword ptr [rdi + 16], 0
+    push rax
+    lea rdi, [rsi - 16]
+    mov rsi, qword ptr [rdi]
+    X64_VEC_CACHE_FREE 1, .L\pfx\()_vf_vcache, .L\pfx\()_vf_unmap
+.L\pfx\()_vf_unmap:
+    mov eax, \sys_munmap
+    syscall
+    pop rax
+1:  ret
+.L\pfx\()_vec_free_end:
+.endm
+
+X64_BSD_VEC_HELPERS mac,  0x020000C5, 0x02000049
+X64_BSD_VEC_HELPERS fbsd, 477,        73
+
+# __rt_vec_grow(rdi=&vec, rsi=min_cap, rdx=elem_size) on Windows x86_64 (64-shard reuse cache, #175, #176)
 .Lwin_vec_grow_start:
     cmp qword ptr [rdi + 16], rsi
     jae 9f
@@ -1472,26 +1496,7 @@
 1:  ret
 .Llin_vec_free_end:
 
-# __rt_vec_free(rdi=&vec) on macOS x86_64 — preserves rax!
-.Lmac_vec_free_start:
-    mov rsi, qword ptr [rdi]
-    test rsi, rsi
-    jz 1f
-    mov qword ptr [rdi], 0
-    mov qword ptr [rdi + 8], 0
-    mov qword ptr [rdi + 16], 0
-    push rax
-    lea rdi, [rsi - 16]
-    mov rsi, qword ptr [rdi]
-    X64_VEC_CACHE_FREE 1, .Lmvf_vcache, .Lmvf_unmap
-.Lmvf_unmap:
-    mov eax, 0x02000049                     # macOS munmap
-    syscall
-    pop rax
-1:  ret
-.Lmac_vec_free_end:
-
-# __rt_vec_free(rdi=&vec) on Windows x86_64 — preserves rax!
+# __rt_vec_free(rdi=&vec) on Windows x86_64 — preserves rax! (64-shard reuse cache, #175, #176)
 .Lwin_vec_free_start:
     mov rsi, qword ptr [rdi]
     test rsi, rsi
@@ -2045,9 +2050,10 @@
 .include "compiler/backend/x86_64/modules/replace_linux.inc"
 .Lstream_replace_end:
 
-# __rt_fs_read_line(rdi=&out_opt) -> rax=&out_opt (str?) on Linux x86_64
-# Uses a 4 KiB BSS stdin buffer (single read syscall per 4 KiB) + 255B fast stack buffer.
-.Llin_fs_rl_start:
+# __rt_fs_read_line(rdi=&out_opt) -> rax=&out_opt (str?) for Linux, macOS, and FreeBSD x86_64 (#163)
+# Uses a 4 KiB BSS stdin buffer (1 read syscall / 4 KiB) + 255B fast stack buffer.
+.macro X64_FS_READ_LINE pfx, sys_read, bsd_cf
+.L\pfx\()_fs_rl_start:
     push rbp
     mov rbp, rsp
     push rbx
@@ -2061,23 +2067,29 @@
     mov qword ptr [rbp - 56], 0
     mov qword ptr [rbp - 48], 0
     mov qword ptr [rbp - 40], 0
-.Llrl_bss:
+.L\pfx\()_rl_bss:
     lea r14, [rip + 0]                      # patched -> BSS stdin buffer [pos, end, 4096B]
 1:  mov rax, qword ptr [r14]
     cmp rax, qword ptr [r14 + 8]
     jb 15f
-.Llrl_sys:
-    mov eax, 0                              # Linux SYS_read (patched for macOS/FreeBSD)
-    xor edi, edi                            # fd = 0 (stdin), also clears CF=0
+16: mov eax, \sys_read
+    xor edi, edi                            # fd = 0 (stdin)
     lea rsi, [r14 + 16]
     mov edx, 4096
     syscall
-    jnc 14f
-    neg rax
-14: cmp rax, -4                             # retry on EINTR (Linux -4, macOS/FreeBSD CF=1 & 4) (#645)
-    je .Llrl_sys
+.if \bsd_cf
+    jnc 17f
+    cmp eax, 4                              # EINTR (#645)
+    je 16b
+    jmp 3f
+17: cmp rax, 0
+    jle 3f
+.else
+    cmp rax, -4                             # EINTR (#645)
+    je 16b
     cmp rax, 0
     jle 3f
+.endif
     mov qword ptr [r14], 0
     mov qword ptr [r14 + 8], rax
     xor eax, eax
@@ -2102,7 +2114,7 @@
     lea rdi, [rbp - 56]
     movzx esi, byte ptr [rbp - 320 + r13]
     .byte 0xE8; .long 0
-.Llrl_p_sbb0:
+.L\pfx\()_rl_p_sbb0:
     inc r13d
     jmp 12b
 13: mov r13d, 1
@@ -2110,7 +2122,7 @@
     movzx esi, byte ptr [rbp - 64]
 11: lea rdi, [rbp - 56]
     .byte 0xE8; .long 0
-.Llrl_p_sbb:
+.L\pfx\()_rl_p_sbb:
     jmp 1b
 2:  test ebx, ebx
     js 20f
@@ -2136,7 +2148,7 @@
 40: # Fast path (<= 255B line): allocate directly from string arena, zero mmap/munmap!
     lea rdi, [rbx + 1]
     .byte 0xE8; .long 0
-.Llrl_p_sa:
+.L\pfx\()_rl_p_sa:
     mov rdi, rax
     lea rsi, [rbp - 320]
     mov ecx, ebx
@@ -2147,12 +2159,12 @@
     jmp 5f
 4:  lea rdi, [rbp - 56]
     .byte 0xE8; .long 0
-.Llrl_p_sbt:
+.L\pfx\()_rl_p_sbt:
     mov qword ptr [r12], 1
     mov qword ptr [r12 + 8], rax
     lea rdi, [rbp - 56]
     .byte 0xE8; .long 0
-.Llrl_p_free:
+.L\pfx\()_rl_p_free:
 5:  mov rax, r12
     lea rsp, [rbp - 32]
     pop r14
@@ -2161,9 +2173,14 @@
     pop rbx
     pop rbp
     ret
-.Llin_fs_rl_end:
+.L\pfx\()_fs_rl_end:
+.endm
 
-# __rt_fs_read_line(rdi=&out_opt) on Windows x86_64 (4 KiB BSS-buffered stdin)
+X64_FS_READ_LINE lin,  0,          0
+X64_FS_READ_LINE mac,  0x02000003, 1
+X64_FS_READ_LINE fbsd, 3,          1
+
+# __rt_fs_read_line(rdi=&out_opt) on Windows x86_64 (4 KiB BSS buffer + 255B fast stack buffer, #163)
 .Lwin_fs_rl_start:
     push rbp
     mov rbp, rsp
@@ -2171,39 +2188,39 @@
     push r12
     push r13
     push r14
-    sub rsp, 80
+    push r15
+    sub rsp, 344                            # [rbp-336..-82]: 255B line; [rbp-72]: nread; [rbp-68]: cur; [rbp-64..-41]: SB
     and rsp, -16
-    sub rsp, 48                             # permanent shadow + 5th arg
+    sub rsp, 48                             # shadow + 5th arg
     mov r12, rdi
-    xor r13d, r13d
+    xor r13d, r13d                          # got_any = 0
+    xor ebx, ebx                            # stack_len = 0 (or -1 once spilled to SB)
+    xor r15d, r15d                          # lazy hStdin
+    mov qword ptr [rbp - 64], 0
     mov qword ptr [rbp - 56], 0
     mov qword ptr [rbp - 48], 0
-    mov qword ptr [rbp - 40], 0
 .Lwrl_bss:
     lea r14, [rip + 0]                      # patched -> BSS stdin buffer [pos, end, 4096B]
-    xor ebx, ebx                            # lazy hStdin
 1:  mov rax, qword ptr [r14]
     cmp rax, qword ptr [r14 + 8]
     jb 15f
-    test rbx, rbx
-    jnz 10f
+    test r15, r15
+    jnz 16f
     mov ecx, -10                            # STD_INPUT_HANDLE
-    .byte 0xFF, 0x15
-    .long 0
+    .byte 0xFF, 0x15; .long 0
 .Lwrl_p_gsh:
-    mov rbx, rax                            # hStdin
-10: mov dword ptr [rbp - 64], 0
-    mov rcx, rbx
+    mov r15, rax                            # hStdin
+16: mov dword ptr [rbp - 72], 0
+    mov rcx, r15
     lea rdx, [r14 + 16]
     mov r8d, 4096
-    lea r9, [rbp - 64]
+    lea r9, [rbp - 72]
     mov qword ptr [rsp + 32], 0
-    .byte 0xFF, 0x15
-    .long 0
+    .byte 0xFF, 0x15; .long 0
 .Lwrl_p_rf:
     test eax, eax
     jz 3f
-    mov eax, dword ptr [rbp - 64]
+    mov eax, dword ptr [rbp - 72]
     test eax, eax
     jz 3f
     mov qword ptr [r14], 0
@@ -2213,35 +2230,75 @@
     inc rax
     mov qword ptr [r14], rax
     mov r13d, 1
-    cmp esi, 10
+    cmp esi, 10                             # '\n'
     je 2f
-    lea rdi, [rbp - 56]
+    test ebx, ebx
+    js 11f
+    cmp ebx, 255
+    jae 10f
+    mov byte ptr [rbp - 336 + rbx], sil
+    inc ebx
+    jmp 1b
+10: mov byte ptr [rbp - 68], sil
+    xor r13d, r13d
+12: cmp r13d, ebx
+    jae 13f
+    lea rdi, [rbp - 64]
+    movzx esi, byte ptr [rbp - 336 + r13]
+    .byte 0xE8; .long 0
+.Lwrl_p_sbb0:
+    inc r13d
+    jmp 12b
+13: mov r13d, 1
+    mov ebx, -1
+    movzx esi, byte ptr [rbp - 68]
+11: lea rdi, [rbp - 64]
     .byte 0xE8; .long 0
 .Lwrl_p_sbb:
     jmp 1b
-2:  mov rax, qword ptr [rbp - 48]
+2:  test ebx, ebx
+    js 20f
+    test ebx, ebx
+    jz 40f
+    cmp byte ptr [rbp - 337 + rbx], 13      # strip trailing '\r'
+    jne 40f
+    dec ebx
+    jmp 40f
+20: mov rax, qword ptr [rbp - 56]
     test rax, rax
     jz 4f
-    mov rcx, qword ptr [rbp - 56]
-    cmp byte ptr [rcx + rax - 1], 13
+    mov rcx, qword ptr [rbp - 64]
+    cmp byte ptr [rcx + rax - 1], 13        # strip trailing '\r'
     jne 4f
-    dec qword ptr [rbp - 48]
+    dec qword ptr [rbp - 56]
     jmp 4f
 3:  test r13d, r13d
     jnz 2b                                  # strip trailing '\r' even at EOF without '\n' (#647)
     mov qword ptr [r12], 0
     mov qword ptr [r12 + 8], 0
     jmp 5f
-4:  lea rdi, [rbp - 56]
+40: lea rdi, [rbx + 1]
+    .byte 0xE8; .long 0
+.Lwrl_p_sa:
+    mov rdi, rax
+    lea rsi, [rbp - 336]
+    mov ecx, ebx
+    rep movsb
+    mov byte ptr [rdi], 0
+    mov qword ptr [r12], 1
+    mov qword ptr [r12 + 8], rax
+    jmp 5f
+4:  lea rdi, [rbp - 64]
     .byte 0xE8; .long 0
 .Lwrl_p_sbt:
     mov qword ptr [r12], 1
     mov qword ptr [r12 + 8], rax
-    lea rdi, [rbp - 56]
+    lea rdi, [rbp - 64]
     .byte 0xE8; .long 0
 .Lwrl_p_free:
 5:  mov rax, r12
-    lea rsp, [rbp - 32]
+    lea rsp, [rbp - 40]
+    pop r15
     pop r14
     pop r13
     pop r12
