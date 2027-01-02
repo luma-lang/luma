@@ -11,12 +11,13 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 SUFFIX = ".exe" if os.name == "nt" else ""
 PROGRAMS = ("string_lifetime", "string_scan", "reduction_order", "float_struct", "math",
+            "enums_switch", "enum_match_payload",
             "large_fixed_arrays", "radix_sort", "net_strings", "net_concurrent_recv", "slice_fold", "mask_width",
             "index_updates", "range_folds", "checked_loops", "ascii_case", "vec_append",
             "vec_sum", "vec_slice_args", "opt_edge_cases", "str_reclaim", "optional_length",
             "borrowed_containers", "rand_reduction", "unsigned_math", "short_circuit",
             "expression_calls", "float_expressions", "contextual_names", "inline_alias",
-            "inline_trailing_branch",
+            "inline_trailing_branch", "inline_budget",
             "template_strings", "struct_methods", "generics", "generics_cross_file", "functional",
             "vec_opt_agg", "memory_intrinsics", "frame_copy", "shift_assign", "frame_operands",
             "signed_constants", "mut_struct_fields", "nested_structs", "early_continue",
@@ -114,6 +115,10 @@ def main():
                                check=True, timeout=90)
                 passed += 1
                 print("PASS linux-kernel hosted builtins and zero-syscall check")
+                subprocess.run([sys.executable, ROOT / "tests/regressions/inline_budget.py", build[0]],
+                               check=True, timeout=90)
+                passed += 1
+                print("PASS nested inline budget register preservation")
                 subprocess.run([sys.executable, ROOT / "tests/cli/packages.py", build[0]],
                                check=True, timeout=90)
                 passed += 1
@@ -179,6 +184,16 @@ def main():
         print("PASS stdin EOF and final partial lines")
         passed += 1
 
+        rt_cmd = [sys.executable, "-B", ROOT / "tests/cli/freebsd_regressions.py",
+                  build[0], "--runtime-only"]
+        if args.target:
+            rt_cmd.extend(["--target", args.target])
+        if args.runner:
+            rt_cmd.extend(["--runner", args.runner])
+        subprocess.run(rt_cmd, check=True, timeout=180)
+        print(f"PASS buffered readLine, Vec reuse, UDP/kqueue and fs/os runtime regressions ({args.target or 'host'})")
+        passed += 1
+
         if args.target == "windows-x86_64" or (not args.target and SUFFIX == ".exe"):
             for flags in ([], ["--release"]):
                 exe = Path(tmp) / "windows.exe"
@@ -237,6 +252,8 @@ def main():
             folder = "runtime" if trap else "run"
             if name in ("string_rewind", "index_string_rewind"):
                 folder = "fs/rewind"
+            elif name == "enum_match_payload":
+                folder = "regressions"
             src = ROOT / "tests" / folder / (name + ".lm")
             for release in (False, True):
                 flags = ["--release"] if release else []

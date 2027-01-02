@@ -12,6 +12,41 @@ a64_emit_deferred_return:
     call a64_pop
 1:  ret
 
+# Unwind all defer frames inside the current loop, including any enclosing switch
+# arm defers inside that loop, for `continue;`.
+a64_emit_deferred_continue:
+    cmp qword ptr [rip + backend_defer_frame], 0
+    je 9f
+    push rbx
+    push r12
+    mov rbx, qword ptr [rip + backend_defer_frame]
+    push rbx
+    mov qword ptr [rip + backend_defer_frame], 0
+    mov r12, qword ptr [rip + a64_loop_depth]
+1:  mov rax, qword ptr [rbx + DEFER_EXIT_LOOP]
+    cmp rax, r12
+    je 2f
+    test eax, 0x40000000
+    jz 3f
+    mov ecx, eax
+    and ecx, 0x3FFFFFFF
+    test ecx, ecx
+    jz 3f
+    cmp ecx, 64
+    jae 3f
+    lea rdx, [rip + a64_sw_lstack]
+    cmp qword ptr [rdx + rcx * 8], r12
+    jne 3f
+2:  mov rdi, qword ptr [rbx + 8]
+    call qword ptr [rbx + 32]
+    mov rbx, qword ptr [rbx]
+    test rbx, rbx
+    jnz 1b
+3:  pop qword ptr [rip + backend_defer_frame]
+    pop r12
+    pop rbx
+9:  ret
+
 # --- Statements ---
 a64_emit_block:
     cmp rdi, -1
@@ -2245,9 +2280,7 @@ a64_emit_for_range_reg:
     jmp .Las_ret
 
 .Las_continue:
-    mov rsi, qword ptr [rip + a64_loop_depth]
-    mov edi, DEFER_EXIT_LOOP
-    call backend_emit_deferred
+    call a64_emit_deferred_continue
     call a64_emit_b_ph
     mov rcx, qword ptr [rip + a64_cnt_cnt]
     cmp rcx, A64_MAX_JUMPS

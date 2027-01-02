@@ -388,7 +388,7 @@
     # Check high half and page-rounding overflow before allocating.
     WORD_PAIR 0x9BD47D2A, 0xB400004A  # umulh x10, x9, x20 ; cbz x10, +8
     WORD_PAIR 0xD4200000, 0x9B147D29  # brk #0 ; mul x9, x9, x20
-    # Sub-page small-object slab allocator (64..2048B classes) for Linux/macOS/FreeBSD/Windows ARM64:
+    # Sub-page small-object slab allocator (64..2048B classes) for Linux/macOS/FreeBSD/Windows ARM64 (#175):
     # packs up to 256 small Vec/StringBuilder/Map buffers into one 16 KiB page (256x less RAM!)
     cmp qword ptr [rip + g_target], TARGET_UEFI_ARM64
     je .Lavh_grow_page_align
@@ -748,7 +748,7 @@
     cmp qword ptr [rip + g_target], TARGET_UEFI_ARM64
     je .Lavh_free_uefi
     mov edi, 0xF9400001; call a64_emit32    # ldr x1, [x0, #0]
-    # Linux, macOS, FreeBSD & Windows ARM64: sub-page small objects (< 4096B) return to free_head[cls] with 0 syscalls!
+    # Linux, macOS, FreeBSD & Windows ARM64: sub-page small objects (< 4096B) return to free_head[cls] with 0 syscalls! (#175)
     cmp qword ptr [rip + g_bss_size], 0x62000
     jae 12f
     mov qword ptr [rip + g_bss_size], 0x62000
@@ -1302,17 +1302,10 @@
     .long 0xD65F03C0
     WORDS_END
 
-    # HELPER_FS_READ_LINE(x0=&out_opt) -> x0=&out_opt
+    # HELPER_FS_READ_LINE(x0=&out_opt) -> x0=&out_opt (4 KiB BSS-buffered across Linux, macOS, FreeBSD, Windows ARM64, #163)
 .Lavh_rl:
     bt rbx, HELPER_FS_READ_LINE
     jnc .Lavh_cln
-    cmp qword ptr [rip + g_target], TARGET_WINDOWS_ARM64
-    jne .Lavh_rl_posix
-    mov rdi, r12
-    call a64_win_emit_fs_read_line
-    jmp .Lavh_cln
-.Lavh_rl_posix:
-    # Linux, macOS, and FreeBSD ARM64: 4 KiB BSS-buffered fs.readLine() at bss+0x62000 (1 syscall / 4 KiB!)
     cmp qword ptr [rip + g_bss_size], 0x64000
     jae 13f
     mov qword ptr [rip + g_bss_size], 0x64000
@@ -1322,7 +1315,7 @@
     .long 0xA9BF7BFD         # stp x29, x30, [sp, #-16]!
     .long 0xA9BF53F3         # stp x19, x20, [sp, #-16]! (x19=&out_opt, x20=got_any)
     .long 0xA9BF5BF5         # stp x21, x22, [sp, #-16]! (x21=sb_used, x22=bss_buf)
-    .long 0xD10083FF         # sub sp, sp, #32 ([sp..sp+23]=sb)
+    .long 0xD10083FF         # sub sp, sp, #32 ([sp..23]=sb, [sp+24]=win nread)
     .long 0xAA0003F3         # x19 = &out_opt
     .long 0xD2800014         # x20 = 0 (got_any)
     .long 0xD2800015         # x21 = 0 (sb_used)
@@ -1339,18 +1332,40 @@
     WORD_PAIR 0xF94002C9, 0xF94006CA  # ldr x9, [x22, #0] (pos) ; ldr x10, [x22, #8] (end)
     mov edi, 0xEB0A013F; call a64_word_b_lo  # cmp x9, x10
     push rax # [1] b.lo have_bytes
-    # Refill 4096 bytes from stdin (retry on EINTR = -4, #645)
+    xor r15d, r15d                           # optional extra eof branch (Windows ReadFile==0)
+    cmp qword ptr [rip + g_target], TARGET_WINDOWS_ARM64
+    je .Lavh_rl_refill_win
+    # POSIX refill 4096 bytes from stdin (retry on EINTR = -4, #645)
     mov r14, qword ptr [rip + g_code_len]
     WORDS
-    .long 0xD2800000         # x0 = 0 (stdin)
+    .long 0xD2800000         # mov x0, #0 (stdin)
     .long 0x910042C1         # add x1, x22, #16
     .long 0xD2820002         # mov x2, #4096
     WORDS_END
-    mov edi, 63; mov esi, 3; call a64_emit_syscall_checked
-    mov edi, 0xB100101F; call a64_word_b_eq # cmn x0, #4 (-EINTR) ; b.eq retry_read
+    mov edi, 63; mov esi, 3; call a64_emit_syscall_checked # Linux 63 / macOS&FreeBSD 3
+    mov edi, 0xB100101F; call a64_word_b_eq                # cmn x0, #4 (-EINTR) ; b.eq retry_read
     call a64_patch_b19_r14
-    mov edi, 0xF100001F; call a64_word_b_le # cmp x0, #0 ; b.le eof
+    mov edi, 0xF100001F; call a64_word_b_le                # cmp x0, #0 ; b.le eof
     push rax # [2] b.le eof
+    jmp .Lavh_rl_refill_done
+.Lavh_rl_refill_win:
+    # Windows ARM64 refill 4096 bytes via GetStdHandle(-10) + ReadFile
+    mov edi, 0x92800120; call a64_emit32                   # mov x0, #-10 (STD_INPUT_HANDLE)
+    mov edi, WIN_IAT_GET_STD_HANDLE; call a64_emit_win_call
+    WORDS
+    .long 0xB9001BFF         # str wzr, [sp, #24] (nread = 0)
+    .long 0x910042C1         # add x1, x22, #16 (buf)
+    .long 0xD2820002         # mov x2, #4096
+    .long 0x910063E3         # add x3, sp, #24 (&nread)
+    .long 0xD2800004         # mov x4, #0 (NULL)
+    WORDS_END
+    mov edi, WIN_IAT_READ_FILE; call a64_emit_win_call
+    mov edi, 0x2A0003E0; call a64_emit32                   # mov w0, w0 (zero-ext BOOL, #799)
+    xor edi, edi; call a64_emit_cbz_ph; mov r15, rax       # cbz x0, eof
+    mov edi, 0xB9401BE0; call a64_emit32                   # ldr w0, [sp, #24] (bytes read)
+    mov edi, 0xF100001F; call a64_word_b_le                # cmp x0, #0 ; b.le eof
+    push rax # [2] b.le eof
+.Lavh_rl_refill_done:
     WORD_PAIR 0xD2800009, 0xAA0003EA  # x9 = 0 ; x10 = bytes_read
     WORD_PAIR 0xF90002DF, 0xF90006CA  # str xzr, [x22, #0] ; str x10, [x22, #8]
     # have_bytes: x9=pos, x10=end (x9 < x10)
@@ -1438,7 +1453,9 @@
     call a64_emit_memcpy_x0_x1_x2
     call a64_emit_b_ph; call a64_patch_b26_r13
     # eof:
-    mov rdi, qword ptr [rsp + 32]; call a64_patch_b19_here # [2]
+    test r15, r15; jz 14f
+    mov edi, r15d; call a64_patch_b19_here
+14: mov rdi, qword ptr [rsp + 32]; call a64_patch_b19_here # [2]
     mov edi, 20; call a64_emit_cbnz_ph; push rax # [11] cbnz x20, strip_sb_cr (#647)
     WORD_PAIR 0xF900027F, 0xF900067F  # str xzr, [x19, #0] ; str xzr, [x19, #8]
     call a64_emit_b_ph; mov r15, rax        # b exit

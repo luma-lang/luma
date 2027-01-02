@@ -1501,12 +1501,12 @@ x86_64_codegen:
     jmp .Lcg_cv_free
 .Lcg_cv_grow_fbsd:
     lea rdi, [rip + .Lfbsd_vec_grow_start]; mov esi, .Lfbsd_vec_grow_end - .Lfbsd_vec_grow_start; call emit_bytes
-    lea edi, [r13 + .Lfvg_vcache - .Lfbsd_vec_grow_start + 3]
+    lea edi, [r13 + .Lfbsd_vg_vcache - .Lfbsd_vec_grow_start + 3]
     mov esi, PATCH_BSS; mov rdx, qword ptr [rip + cg_vcache_bss_off]; call patch_add_plain
     jmp .Lcg_cv_free
 .Lcg_cv_grow_mac:
     lea rdi, [rip + .Lmac_vec_grow_start]; mov esi, .Lmac_vec_grow_end - .Lmac_vec_grow_start; call emit_bytes
-    lea edi, [r13 + .Lmvg_vcache - .Lmac_vec_grow_start + 3]
+    lea edi, [r13 + .Lmac_vg_vcache - .Lmac_vec_grow_start + 3]
     mov esi, PATCH_BSS; mov rdx, qword ptr [rip + cg_vcache_bss_off]; call patch_add_plain
     jmp .Lcg_cv_free
 .Lcg_cv_grow_uefi:
@@ -1544,12 +1544,12 @@ x86_64_codegen:
     jmp .Lcg_cv_push
 .Lcg_cv_free_fbsd:
     lea rdi, [rip + .Lfbsd_vec_free_start]; mov esi, .Lfbsd_vec_free_end - .Lfbsd_vec_free_start; call emit_bytes
-    lea edi, [r13 + .Lfvf_vcache - .Lfbsd_vec_free_start + 3]
+    lea edi, [r13 + .Lfbsd_vf_vcache - .Lfbsd_vec_free_start + 3]
     mov esi, PATCH_BSS; mov rdx, qword ptr [rip + cg_vcache_bss_off]; call patch_add_plain
     jmp .Lcg_cv_push
 .Lcg_cv_free_mac:
     lea rdi, [rip + .Lmac_vec_free_start]; mov esi, .Lmac_vec_free_end - .Lmac_vec_free_start; call emit_bytes
-    lea edi, [r13 + .Lmvf_vcache - .Lmac_vec_free_start + 3]
+    lea edi, [r13 + .Lmac_vf_vcache - .Lmac_vec_free_start + 3]
     mov esi, PATCH_BSS; mov rdx, qword ptr [rip + cg_vcache_bss_off]; call patch_add_plain
     jmp .Lcg_cv_push
 .Lcg_cv_free_uefi:
@@ -1634,44 +1634,53 @@ x86_64_codegen:
     jnc .Lcg_cv_cln
     mov r13, qword ptr [rip + g_code_len]
     mov qword ptr [r12 + HELPER_FS_READ_LINE * 8], r13
+    # Reserve 4112-byte BSS stdin read buffer (pos, end, 4096B buf) on all hosted targets (#163)
+    mov rax, qword ptr [rip + g_bss_size]
+    add rax, 7
+    and rax, -8
+    push rax
+    add rax, 4112
+    mov qword ptr [rip + g_bss_size], rax
     cmp qword ptr [rip + g_target], TARGET_WINDOWS_X64
     je .Lcg_cv_rl_win
-    # Linux, macOS, and FreeBSD x86_64: 4 KiB BSS stdin read buffer (pos, end, 4096B buf)
-    mov rax, qword ptr [rip + g_bss_size]
-    add rax, 7
-    and rax, -8
-    push rax
-    add rax, 4112
-    mov qword ptr [rip + g_bss_size], rax
-    lea rdi, [rip + .Llin_fs_rl_start]; mov esi, .Llin_fs_rl_end - .Llin_fs_rl_start; call emit_bytes
     cmp qword ptr [rip + g_target], TARGET_MACOS_X64
-    jne 10f
-    mov rax, qword ptr [rip + g_code_buf]
-    mov dword ptr [rax + r13 + (.Llrl_sys - .Llin_fs_rl_start) + 1], 0x02000003
-    jmp 11f
-10: cmp qword ptr [rip + g_target], TARGET_FREEBSD_X64
-    jne 11f
-    mov rax, qword ptr [rip + g_code_buf]
-    mov dword ptr [rax + r13 + (.Llrl_sys - .Llin_fs_rl_start) + 1], 3
-11: lea edi, [r13 + .Llrl_bss - .Llin_fs_rl_start + 3]; mov esi, PATCH_BSS; pop rdx; call patch_add_plain
-    lea edi, [r13 + .Llrl_p_sbb0 - .Llin_fs_rl_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_SB_APPEND_BYTE; call patch_add_plain
-    lea edi, [r13 + .Llrl_p_sbb - .Llin_fs_rl_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_SB_APPEND_BYTE; call patch_add_plain
-    lea edi, [r13 + .Llrl_p_sa - .Llin_fs_rl_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_STR_ALLOC; call patch_add_plain
-    lea edi, [r13 + .Llrl_p_sbt - .Llin_fs_rl_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_SB_TO_STR; call patch_add_plain
-    lea edi, [r13 + .Llrl_p_free - .Llin_fs_rl_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_VEC_FREE; call patch_add_plain
+    je .Lcg_cv_rl_mac
+    cmp qword ptr [rip + g_target], TARGET_FREEBSD_X64
+    je .Lcg_cv_rl_fbsd
+    lea rdi, [rip + .Llin_fs_rl_start]; mov esi, .Llin_fs_rl_end - .Llin_fs_rl_start; call emit_bytes
+    lea edi, [r13 + .Llin_rl_bss - .Llin_fs_rl_start + 3]; mov esi, PATCH_BSS; pop rdx; call patch_add_plain
+    lea edi, [r13 + .Llin_rl_p_sbb0 - .Llin_fs_rl_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_SB_APPEND_BYTE; call patch_add_plain
+    lea edi, [r13 + .Llin_rl_p_sbb - .Llin_fs_rl_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_SB_APPEND_BYTE; call patch_add_plain
+    lea edi, [r13 + .Llin_rl_p_sa - .Llin_fs_rl_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_STR_ALLOC; call patch_add_plain
+    lea edi, [r13 + .Llin_rl_p_sbt - .Llin_fs_rl_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_SB_TO_STR; call patch_add_plain
+    lea edi, [r13 + .Llin_rl_p_free - .Llin_fs_rl_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_VEC_FREE; call patch_add_plain
+    jmp .Lcg_cv_cln
+.Lcg_cv_rl_mac:
+    lea rdi, [rip + .Lmac_fs_rl_start]; mov esi, .Lmac_fs_rl_end - .Lmac_fs_rl_start; call emit_bytes
+    lea edi, [r13 + .Lmac_rl_bss - .Lmac_fs_rl_start + 3]; mov esi, PATCH_BSS; pop rdx; call patch_add_plain
+    lea edi, [r13 + .Lmac_rl_p_sbb0 - .Lmac_fs_rl_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_SB_APPEND_BYTE; call patch_add_plain
+    lea edi, [r13 + .Lmac_rl_p_sbb - .Lmac_fs_rl_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_SB_APPEND_BYTE; call patch_add_plain
+    lea edi, [r13 + .Lmac_rl_p_sa - .Lmac_fs_rl_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_STR_ALLOC; call patch_add_plain
+    lea edi, [r13 + .Lmac_rl_p_sbt - .Lmac_fs_rl_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_SB_TO_STR; call patch_add_plain
+    lea edi, [r13 + .Lmac_rl_p_free - .Lmac_fs_rl_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_VEC_FREE; call patch_add_plain
+    jmp .Lcg_cv_cln
+.Lcg_cv_rl_fbsd:
+    lea rdi, [rip + .Lfbsd_fs_rl_start]; mov esi, .Lfbsd_fs_rl_end - .Lfbsd_fs_rl_start; call emit_bytes
+    lea edi, [r13 + .Lfbsd_rl_bss - .Lfbsd_fs_rl_start + 3]; mov esi, PATCH_BSS; pop rdx; call patch_add_plain
+    lea edi, [r13 + .Lfbsd_rl_p_sbb0 - .Lfbsd_fs_rl_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_SB_APPEND_BYTE; call patch_add_plain
+    lea edi, [r13 + .Lfbsd_rl_p_sbb - .Lfbsd_fs_rl_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_SB_APPEND_BYTE; call patch_add_plain
+    lea edi, [r13 + .Lfbsd_rl_p_sa - .Lfbsd_fs_rl_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_STR_ALLOC; call patch_add_plain
+    lea edi, [r13 + .Lfbsd_rl_p_sbt - .Lfbsd_fs_rl_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_SB_TO_STR; call patch_add_plain
+    lea edi, [r13 + .Lfbsd_rl_p_free - .Lfbsd_fs_rl_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_VEC_FREE; call patch_add_plain
     jmp .Lcg_cv_cln
 .Lcg_cv_rl_win:
-    mov rax, qword ptr [rip + g_bss_size]
-    add rax, 7
-    and rax, -8
-    push rax
-    add rax, 4112
-    mov qword ptr [rip + g_bss_size], rax
     lea rdi, [rip + .Lwin_fs_rl_start]; mov esi, .Lwin_fs_rl_end - .Lwin_fs_rl_start; call emit_bytes
     lea edi, [r13 + .Lwrl_bss - .Lwin_fs_rl_start + 3]; mov esi, PATCH_BSS; pop rdx; call patch_add_plain
     lea edi, [r13 + .Lwrl_p_gsh - .Lwin_fs_rl_start - 4]; mov esi, PATCH_IAT; mov edx, WIN_IAT_GET_STD_HANDLE; call patch_add_plain
     lea edi, [r13 + .Lwrl_p_rf - .Lwin_fs_rl_start - 4]; mov esi, PATCH_IAT; mov edx, WIN_IAT_READ_FILE; call patch_add_plain
+    lea edi, [r13 + .Lwrl_p_sbb0 - .Lwin_fs_rl_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_SB_APPEND_BYTE; call patch_add_plain
     lea edi, [r13 + .Lwrl_p_sbb - .Lwin_fs_rl_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_SB_APPEND_BYTE; call patch_add_plain
+    lea edi, [r13 + .Lwrl_p_sa - .Lwin_fs_rl_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_STR_ALLOC; call patch_add_plain
     lea edi, [r13 + .Lwrl_p_sbt - .Lwin_fs_rl_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_SB_TO_STR; call patch_add_plain
     lea edi, [r13 + .Lwrl_p_free - .Lwin_fs_rl_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_VEC_FREE; call patch_add_plain
 
@@ -1874,18 +1883,18 @@ x86_64_codegen:
     cmp qword ptr [rip + g_target], TARGET_FREEBSD_X64
     je .Lcg_fld_fbsd
     lea rdi, [rip + .Llin_fs_ld_start]; mov esi, .Llin_fs_ld_end - .Llin_fs_ld_start; call emit_bytes
-    lea edi, [r13 + .Llfld_p_sa  - .Llin_fs_ld_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_STR_ALLOC; call patch_add_plain
-    lea edi, [r13 + .Llfld_p_vp  - .Llin_fs_ld_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_VEC_PUSH;  call patch_add_plain
+    lea edi, [r13 + .Llin_fld_p_sa  - .Llin_fs_ld_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_STR_ALLOC; call patch_add_plain
+    lea edi, [r13 + .Llin_fld_p_vp  - .Llin_fs_ld_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_VEC_PUSH;  call patch_add_plain
     jmp .Lcg_os_misc
 .Lcg_fld_fbsd:
     lea rdi, [rip + .Lfbsd_fs_ld_start]; mov esi, .Lfbsd_fs_ld_end - .Lfbsd_fs_ld_start; call emit_bytes
-    lea edi, [r13 + .Lffld_p_sa  - .Lfbsd_fs_ld_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_STR_ALLOC; call patch_add_plain
-    lea edi, [r13 + .Lffld_p_vp  - .Lfbsd_fs_ld_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_VEC_PUSH;  call patch_add_plain
+    lea edi, [r13 + .Lfbsd_fld_p_sa  - .Lfbsd_fs_ld_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_STR_ALLOC; call patch_add_plain
+    lea edi, [r13 + .Lfbsd_fld_p_vp  - .Lfbsd_fs_ld_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_VEC_PUSH;  call patch_add_plain
     jmp .Lcg_os_misc
 .Lcg_fld_mac:
     lea rdi, [rip + .Lmac_fs_ld_start]; mov esi, .Lmac_fs_ld_end - .Lmac_fs_ld_start; call emit_bytes
-    lea edi, [r13 + .Lmfld_p_sa  - .Lmac_fs_ld_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_STR_ALLOC; call patch_add_plain
-    lea edi, [r13 + .Lmfld_p_vp  - .Lmac_fs_ld_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_VEC_PUSH;  call patch_add_plain
+    lea edi, [r13 + .Lmac_fld_p_sa  - .Lmac_fs_ld_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_STR_ALLOC; call patch_add_plain
+    lea edi, [r13 + .Lmac_fld_p_vp  - .Lmac_fs_ld_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_VEC_PUSH;  call patch_add_plain
     jmp .Lcg_os_misc
 .Lcg_fld_win:
     lea rdi, [rip + .Lwin_fs_ld_start]; mov esi, .Lwin_fs_ld_end - .Lwin_fs_ld_start; call emit_bytes
@@ -1941,31 +1950,31 @@ x86_64_codegen:
     call cg_emit_obj_os_init_chk
     mov r13, qword ptr [rip + g_code_len]
     lea rdi, [rip + .Llin_os_exec_start]; mov esi, .Llin_os_exec_end - .Llin_os_exec_start; call emit_bytes
-    lea edi, [r13 + .Lloe_bss   - .Llin_os_exec_start + 3]; mov esi, PATCH_BSS;    xor edx, edx; call patch_add_plain
-    lea edi, [r13 + .Lloe_p_sba - .Llin_os_exec_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_SB_APPEND; call patch_add_plain
-    lea edi, [r13 + .Lloe_p_sbt - .Llin_os_exec_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_SB_TO_STR; call patch_add_plain
-    lea edi, [r13 + .Lloe_p_vf1 - .Llin_os_exec_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_VEC_FREE;  call patch_add_plain
-    lea edi, [r13 + .Lloe_p_vf2 - .Llin_os_exec_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_VEC_FREE;  call patch_add_plain
+    lea edi, [r13 + .Llin_oe_bss   - .Llin_os_exec_start + 3]; mov esi, PATCH_BSS;    xor edx, edx; call patch_add_plain
+    lea edi, [r13 + .Llin_oe_p_sba - .Llin_os_exec_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_SB_APPEND; call patch_add_plain
+    lea edi, [r13 + .Llin_oe_p_sbt - .Llin_os_exec_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_SB_TO_STR; call patch_add_plain
+    lea edi, [r13 + .Llin_oe_p_vf1 - .Llin_os_exec_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_VEC_FREE;  call patch_add_plain
+    lea edi, [r13 + .Llin_oe_p_vf2 - .Llin_os_exec_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_VEC_FREE;  call patch_add_plain
     jmp .Lcg_ch_net
 .Lcg_oe_fbsd:
     mov r13, qword ptr [rip + g_code_len]
     mov qword ptr [r12 + HELPER_OS_EXEC * 8], r13
     lea rdi, [rip + .Lfbsd_os_exec_start]; mov esi, .Lfbsd_os_exec_end - .Lfbsd_os_exec_start; call emit_bytes
-    lea edi, [r13 + .Lfoe_bss   - .Lfbsd_os_exec_start + 3]; mov esi, PATCH_BSS;    xor edx, edx; call patch_add_plain
-    lea edi, [r13 + .Lfoe_p_sba - .Lfbsd_os_exec_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_SB_APPEND; call patch_add_plain
-    lea edi, [r13 + .Lfoe_p_sbt - .Lfbsd_os_exec_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_SB_TO_STR; call patch_add_plain
-    lea edi, [r13 + .Lfoe_p_vf1 - .Lfbsd_os_exec_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_VEC_FREE;  call patch_add_plain
-    lea edi, [r13 + .Lfoe_p_vf2 - .Lfbsd_os_exec_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_VEC_FREE;  call patch_add_plain
+    lea edi, [r13 + .Lfbsd_oe_bss   - .Lfbsd_os_exec_start + 3]; mov esi, PATCH_BSS;    xor edx, edx; call patch_add_plain
+    lea edi, [r13 + .Lfbsd_oe_p_sba - .Lfbsd_os_exec_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_SB_APPEND; call patch_add_plain
+    lea edi, [r13 + .Lfbsd_oe_p_sbt - .Lfbsd_os_exec_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_SB_TO_STR; call patch_add_plain
+    lea edi, [r13 + .Lfbsd_oe_p_vf1 - .Lfbsd_os_exec_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_VEC_FREE;  call patch_add_plain
+    lea edi, [r13 + .Lfbsd_oe_p_vf2 - .Lfbsd_os_exec_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_VEC_FREE;  call patch_add_plain
     jmp .Lcg_ch_net
 .Lcg_oe_mac:
     mov r13, qword ptr [rip + g_code_len]
     mov qword ptr [r12 + HELPER_OS_EXEC * 8], r13
     lea rdi, [rip + .Lmac_os_exec_start]; mov esi, .Lmac_os_exec_end - .Lmac_os_exec_start; call emit_bytes
-    lea edi, [r13 + .Lmoe_bss   - .Lmac_os_exec_start + 3]; mov esi, PATCH_BSS;    xor edx, edx; call patch_add_plain
-    lea edi, [r13 + .Lmoe_p_sba - .Lmac_os_exec_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_SB_APPEND; call patch_add_plain
-    lea edi, [r13 + .Lmoe_p_sbt - .Lmac_os_exec_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_SB_TO_STR; call patch_add_plain
-    lea edi, [r13 + .Lmoe_p_vf1 - .Lmac_os_exec_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_VEC_FREE;  call patch_add_plain
-    lea edi, [r13 + .Lmoe_p_vf2 - .Lmac_os_exec_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_VEC_FREE;  call patch_add_plain
+    lea edi, [r13 + .Lmac_oe_bss   - .Lmac_os_exec_start + 3]; mov esi, PATCH_BSS;    xor edx, edx; call patch_add_plain
+    lea edi, [r13 + .Lmac_oe_p_sba - .Lmac_os_exec_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_SB_APPEND; call patch_add_plain
+    lea edi, [r13 + .Lmac_oe_p_sbt - .Lmac_os_exec_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_SB_TO_STR; call patch_add_plain
+    lea edi, [r13 + .Lmac_oe_p_vf1 - .Lmac_os_exec_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_VEC_FREE;  call patch_add_plain
+    lea edi, [r13 + .Lmac_oe_p_vf2 - .Lmac_os_exec_start - 4]; mov esi, PATCH_HELPER; mov edx, HELPER_VEC_FREE;  call patch_add_plain
     jmp .Lcg_ch_net
 .Lcg_oe_win:
     mov r13, qword ptr [rip + g_code_len]

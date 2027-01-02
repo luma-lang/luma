@@ -590,9 +590,14 @@ x32_emit_stmt:
     mov rax, qword ptr [r12 + NODE_OFF_D]; shr rax, 32
     mov edi, eax; call x32_load_var_edx
     mov edi, 0xD039; call x32_u16  # cmp eax, edx
+    mov edi, ebx; call x32_is_unsigned; test eax, eax; jnz 20f
     mov edi, 0x8D                                   # jge (exclusive ..)
     cmp dword ptr [r12 + NODE_OFF_EXTRA], 0; je 1f
     mov edi, 0x8F                                   # jg  (inclusive ..=)
+    jmp 1f
+20: mov edi, 0x83                                   # jae (unsigned exclusive ..)
+    cmp dword ptr [r12 + NODE_OFF_EXTRA], 0; je 1f
+    mov edi, 0x87                                   # ja  (unsigned inclusive ..=)
 1:  call x32_emit_jcc_ph; mov r14, rax
     jmp 11f
 10: mov edi, dword ptr [r12 + NODE_OFF_SYM]; call x32_load_var64
@@ -610,17 +615,36 @@ x32_emit_stmt:
     cmp qword ptr [rsp], 0; je 9f
     mov edi, HELPER_STR_SCOPE; call x32_emit_call_helper
 9:
+    mov r15, -1
     mov edi, ebx; call x32_is_64
     test eax, eax; jnz 13f
     mov edi, dword ptr [r12 + NODE_OFF_SYM]; call x32_load_var
-    mov edi, 0x40; call x32_u8                      # inc eax
+    cmp dword ptr [r12 + NODE_OFF_EXTRA], 0; je 15f
+    mov rax, qword ptr [r12 + NODE_OFF_D]; shr rax, 32
+    mov edi, eax; call x32_load_var_edx
+    mov edi, 0xD039; call x32_u16  # cmp eax, edx
+    call x32_je; mov r15, rax                       # je exit (avoid wrap at TYPE_MAX)
+15: mov edi, 0x40; call x32_u8                      # inc eax
     mov edi, dword ptr [r12 + NODE_OFF_SYM]; call x32_store_var
     jmp 14f
-13: mov edi, dword ptr [r12 + NODE_OFF_SYM]; call x32_load_var64
+13: cmp dword ptr [r12 + NODE_OFF_EXTRA], 0; je 16f
+    mov edi, dword ptr [r12 + NODE_OFF_SYM]; call x32_load_var64
+    mov edi, 0x5052; call x32_u16  # push i_hi ; push i_lo
+    mov rax, qword ptr [r12 + NODE_OFF_D]; shr rax, 32
+    mov edi, eax; call x32_load_var64
+    mov edi, TOK_EQ; mov esi, ebx; call x32_emit_binop64
+    mov edi, 0xC085; call x32_u16  # test eax, eax
+    mov edi, 0x85; call x32_emit_jcc_ph; mov r15, rax # jnz exit
+16: mov edi, dword ptr [r12 + NODE_OFF_SYM]; call x32_load_var64
     mov edi, 0x8301C083; call x32_u32; mov edi, 0xD2; call x32_u16  # add eax, 1 ; adc edx, 0
     mov edi, dword ptr [r12 + NODE_OFF_SYM]; call x32_store_var64
 14: call x32_jmp_to_r13
-    mov r15, qword ptr [rip + g_code_len]
+    mov rax, qword ptr [rip + g_code_len]
+    cmp r15, -1; je 17f
+    push rax
+    mov edi, r15d; mov esi, eax; call x32_patch_rel32
+    pop rax
+17: mov r15, rax
     mov edi, r14d; mov esi, r15d; call x32_patch_rel32
     mov rdi, r15; call x32_patch_breaks
     pop rdi; call x32_end_strings

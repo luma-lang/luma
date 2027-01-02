@@ -652,12 +652,11 @@ xtls_check_write_seq:
     xor eax, eax; ret
 8:  mov rax, -1; ret
 
-# xtls_dtls_replay_check(rdi=conn, rsi=epoch_seq64) -> rax=1 ok, 0 reject (H10: RFC 6347 §4.1.2.6)
+# xtls_dtls_replay_check(rdi=conn, rsi=epoch_seq64) -> rax=1 ok, 0 reject (H10/GHSA-h7q7-g2xq-m8g7: RFC 6347 §4.1.2.6)
 xtls_dtls_replay_check:
     mov r8, rsi; shr r8, 48                         # epoch
     mov r9, 0xFFFFFFFFFFFF
     mov r10, rsi; and r10, r9                       # seq48
-    cmp r10, r9; jae 8f                             # reject 48-bit wrap
     cmp r8, qword ptr [rdi + XTLS_READ_EPOCH]; jne 8f
     mov rax, qword ptr [rdi + XTLS_DTLS_REPLAY_MAX]
     test rax, rax; jz 7f
@@ -1107,7 +1106,7 @@ xtls_recv_record:
 10: mov rax, qword ptr [rsp+19]; bswap rax
     mov qword ptr [rsp+152], rax
     mov rdi, rbx; mov rsi, rax; call xtls_dtls_replay_check
-    test eax, eax; jz .Lxrr_mac_err
+    test eax, eax; jz .Lxrr_again                   # RFC 6347 §4.1.2.6 / GHSA-h7q7-g2xq-m8g7: silently discard
     mov rax, qword ptr [rsp+152]
     mov r11, qword ptr [rsp+104]; sub r11, 16
 1:  mov r8, qword ptr [rbx+304]; mov qword ptr [rsp+0], r8
@@ -1154,7 +1153,7 @@ xtls_recv_record:
 10: mov rax, qword ptr [rsp+19]; bswap rax
     mov qword ptr [rsp+152], rax
     mov rdi, rbx; mov rsi, rax; call xtls_dtls_replay_check
-    test eax, eax; jz .Lxrr_mac_err
+    test eax, eax; jz .Lxrr_again                   # RFC 6347 §4.1.2.6 / GHSA-h7q7-g2xq-m8g7: silently discard
     mov rax, qword ptr [rsp+152]
     mov r11, qword ptr [rsp+104]; sub r11, 24
 1:  mov r8d, dword ptr [rbx+304]; mov dword ptr [rsp+0], r8d
@@ -1190,7 +1189,7 @@ xtls_recv_record:
 10: mov rax, qword ptr [rsp+19]; bswap rax
     mov qword ptr [rsp+152], rax
     mov rdi, rbx; mov rsi, rax; call xtls_dtls_replay_check
-    test eax, eax; jz .Lxrr_mac_err
+    test eax, eax; jz .Lxrr_again                   # RFC 6347 §4.1.2.6 / GHSA-h7q7-g2xq-m8g7: silently discard
     mov rax, qword ptr [rsp+152]
 1:  mov qword ptr [rsp+120], rax                    # seq64
     cmp qword ptr [rbx+48], 0x0301; je 2f

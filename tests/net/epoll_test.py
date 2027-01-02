@@ -67,9 +67,13 @@ import * as os from "os";
 function main() {
     let port = 0;
     let udpPort = 0;
+    let u1Port = 0;
+    let u2Port = 0;
     try {
         port = i64.parse(os.argStr(1))?;
         udpPort = i64.parse(os.argStr(2))?;
+        u1Port = i64.parse(os.argStr(3))?;
+        u2Port = i64.parse(os.argStr(4))?;
     } catch (e) {
         os.exit(3);
     }
@@ -117,6 +121,26 @@ function main() {
     assert(gotUdp == "ping");
     assert(net.epollDel(ep, rw) == 0);
     net.close(rw);
+
+    // #527: a UDP socket that is both readable and writable (mask 5) must appear once;
+    // two such sockets must yield count 2 with two distinct descriptors.
+    const u1 = net.udpBind("127.0.0.1", u1Port);
+    const u2 = net.udpBind("127.0.0.1", u2Port);
+    assert(u1 >= 0 && u2 >= 0);
+    assert(net.epollAdd(ep, u1, 5) == 0);
+    net.udpSendTo(u1, "127.0.0.1", u1Port, "hi");
+    assert(net.waitReadable(u1, 500) > 0);
+    assert(net.epollWait(ep, events, 500) == 1 && events[0] == u1);
+    assert(net.epollAdd(ep, u2, 5) == 0);
+    net.udpSendTo(u2, "127.0.0.1", u2Port, "yo");
+    assert(net.waitReadable(u2, 500) > 0);
+    const n2 = net.epollWait(ep, events, 500);
+    assert(n2 == 2 && events[0] != events[1]);
+    assert((events[0] == u1 && events[1] == u2) || (events[0] == u2 && events[1] == u1));
+    assert(net.epollDel(ep, u1) == 0);
+    assert(net.epollDel(ep, u2) == 0);
+    net.close(u1);
+    net.close(u2);
 
     net.epollAdd(ep, srv, 1);
     let served = 0;
@@ -235,7 +259,15 @@ def main() -> None:
         subprocess.run(build_cmd, check=True, stdout=subprocess.DEVNULL)
         port = find_free_port()
         udp_port = find_free_udp_port()
-        run_cmd = ([runner] if runner else []) + [str(exe), str(port), str(udp_port)]
+        u1_port = find_free_udp_port()
+        while u1_port == udp_port:
+            u1_port = find_free_udp_port()
+        u2_port = find_free_udp_port()
+        while u2_port in (udp_port, u1_port):
+            u2_port = find_free_udp_port()
+        run_cmd = ([runner] if runner else []) + [
+            str(exe), str(port), str(udp_port), str(u1_port), str(u2_port)
+        ]
         proc = subprocess.Popen(run_cmd,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:

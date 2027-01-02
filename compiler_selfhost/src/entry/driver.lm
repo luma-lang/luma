@@ -151,6 +151,66 @@ function isPlainRelative(path: str): bool {
     return !hasParentRef(path, n, win);
 }
 
+// Enter a newly created project directory and verify cwd actually moved into it.
+// Uses a 0-byte sentinel inside `pname` on 64-bit hosts because `os.chdir` returns
+// Result<i64,i64> on full/linux-x86_64 builds and i64 on other selfhost targets.
+function enterNewProjectDir(pname: str): bool {
+    const checkRel = isPlainRelative(pname);
+    const plen = pname.len() as i64;
+    let probeBuf: u8[544] = [0; 544];
+    let probeBase: u8[32] = [0; 32];
+    let probeName = "";
+    let probePath = "";
+    let hasProbe = false;
+    if (plen > 0 && plen <= 496) {
+        let p: i64 = writeStrToBuf(probeBuf, 0, pname);
+        const last = pname[plen - 1] as i64;
+        if (last != 47 && last != 92) {
+            probeBuf[p] = 47;
+            p = p + 1;
+        }
+        const nameOff = p;
+        for (let seq: i64 = 0; seq < 100; seq = seq + 1) {
+            let np: i64 = writeStrToBuf(probeBase, 0, ".luma-new-");
+            if (seq >= 10) {
+                probeBase[np] = (48 + seq / 10) as u8;
+                np = np + 1;
+            }
+            probeBase[np] = (48 + seq % 10) as u8;
+            np = np + 1;
+            const candName = hostBytesToStr(probeBase, 0, np);
+            if (candName.len() == 0) { break; }
+            if (!fs.exists(candName)) {
+                const fullLen = writeStrToBuf(probeBuf, nameOff, candName);
+                probeName = candName;
+                probePath = hostBytesToStr(probeBuf, 0, fullLen);
+                if (probePath.len() > 0) { hasProbe = true; }
+                break;
+            }
+        }
+    }
+    if (hasProbe) {
+        if ((fs.writeBytes(probePath, probeBase, 0) as i64) != 0) {
+            return false;
+        }
+    }
+    os.chdir(pname);
+    if (hasProbe) {
+        if (!fs.exists(probeName)) {
+            fs.remove(probePath);
+            return false;
+        }
+        fs.remove(probeName);
+        if (fs.exists(probeName)) {
+            return false;
+        }
+    }
+    if ((checkRel && fs.exists(pname)) || fs.exists("luma.toml") || fs.exists("src")) {
+        return false;
+    }
+    return true;
+}
+
 function writeTemplateProject(projName: str, nameStart: i64, nameLen: i64): bool {
     if (fs.exists("luma.toml") || fs.exists("src/main.lm")) {
         return false;
@@ -1431,9 +1491,7 @@ export function runCliFastPath() {
             println("'");
             os.exit(1);
         }
-        const checkRel = isPlainRelative(pname);
-        os.chdir(pname);
-        if ((checkRel && fs.exists(pname)) || fs.exists("luma.toml") || fs.exists("src")) {
+        if (!enterNewProjectDir(pname)) {
             print("error: could not enter project directory '");
             print(pname);
             println("'");

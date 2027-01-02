@@ -86,6 +86,18 @@ sys_stat_dev_ino:
     leave
     ret
 
+# sys_sleep_ns(rdi=ns) -> sleep for rdi nanoseconds (< 1s) (#599)
+.global sys_sleep_ns
+sys_sleep_ns:
+    push rdi
+    push 0
+    mov rdi, rsp
+    xor esi, esi
+    mov eax, FBSD_SYS_NANOSLEEP
+    syscall
+    add rsp, 16
+    ret
+
 # sys_write(rdi=fd, rsi=buf, rdx=len) -> rax
 .global sys_write
 sys_write:
@@ -159,18 +171,6 @@ sys_close:
     jnc 1f
     neg rax
 1:  ret
-
-# sys_sleep_ns(rdi=ns) -> sleeps for rdi nanoseconds (< 1e9) (#599)
-.global sys_sleep_ns
-sys_sleep_ns:
-    push rdi
-    push 0
-    mov rdi, rsp
-    xor esi, esi
-    mov eax, FBSD_SYS_NANOSLEEP
-    syscall
-    add rsp, 16
-    ret
 
 # sys_mmap_anon(rdi=size) -> rax (ptr or negative)
 .global sys_mmap_anon

@@ -208,14 +208,14 @@ a64_emit_net_epoll:
     mov edi, dword ptr [rbp - 8]; call a64_patch_b19_here
     WORDS
     .long 0xA9BF7FF3         # stp x19, xzr, [sp, #-16]!
-    .long 0xAA0103F3         # mov x19, x1
+    .long 0xAA0103F3         # mov x19, x1 (fd)
     .long 0xAA1303E0         # mov x0, x19
     .long 0xD2800061         # mov x1, #3 (F_GETFL)
     .long 0xD2800002         # mov x2, #0
     WORDS_END
     xor edi, edi; mov esi, 92; call a64_syscall_or
     mov r12, rax
-    WORD_PAIR 0xB27E0002, 0xAA1303E0  # orr x2, x0, #0x4 (BSD/Darwin O_NONBLOCK)
+    WORD_PAIR 0xB27E0002, 0xAA1303E0  # orr x2, x0, #0x4 (BSD/Darwin O_NONBLOCK) ; mov x0, x19
     mov edi, 0xD2800081; call a64_emit32  # mov x1, #4 (F_SETFL)
     xor edi, edi; mov esi, 92; call a64_emit_syscall_checked
     mov edi, r12d; call a64_patch_b19_here

@@ -1,9 +1,10 @@
 # Streaming byte I/O
 
-Use persistent file handles to process files incrementally. Both the full
-compiler and the standalone self-hosted compiler support the six built-in
-`fs` handle functions (`fs.openRead`, `fs.openWrite`, `fs.openAppend`,
-`fs.read`, `fs.write`, `fs.close`) for **Linux x86_64**; other targets
+Use persistent file handles to process files incrementally. The full compiler
+supports the six built-in `fs` handle functions (`fs.openRead`, `fs.openWrite`,
+`fs.openAppend`, `fs.read`, `fs.write`, `fs.close`) on **Linux x86_64
+(`x86_64`, `obj`) and FreeBSD x86_64 (`freebsd-x86_64`)**; the standalone
+self-hosted compiler also supports them on **Linux x86_64**. Other targets
 report `E0501`. The buffered helpers in [stream.lm](stream.lm) currently
 require the full compiler (the self-hosted compiler rejects `stream.lm`
 helper calls such as `Reader.read` with `E0401`).

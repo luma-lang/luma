@@ -227,6 +227,11 @@ if python3 "$ROOT/tests/regressions/saved_registers.py" "$LUMA"; then
 else
     fail "Register values lost across a call"
 fi
+if python3 "$ROOT/tests/regressions/inline_budget.py" "$LUMA"; then
+    ok "Nested inlining preserves registers across the inline budget boundary"
+else
+    fail "Nested inlining lost values across the inline budget boundary"
+fi
 if python3 "$ROOT/tests/regressions/boot_sector.py" "$LUMA"; then
     ok "A boot sector prints every line"
 else
@@ -2119,6 +2124,13 @@ then
 else
     fail "FreeBSD ELF64 target validation failed"
 fi
+if command -v python3 >/dev/null 2>&1; then
+    if python3 -B "$ROOT/tests/cli/freebsd_regressions.py" "$LUMA" >/dev/null; then
+        ok "FreeBSD runtime, host retry, buffered readLine, Vec cache and unified x86_64 fs/os regressions"
+    else
+        fail "FreeBSD regression checks failed"
+    fi
+fi
 fi # group targets
 
 if want_group "stdlib_net_fs_os_ffi"; then
@@ -2321,6 +2333,12 @@ if command -v qemu-aarch64 >/dev/null 2>&1; then
         fail "--no-overflow-checks arm64 mismatch: out=[$NO_OVF_A64_OUT] dw_rc=$DW_A64_RC"
     fi
 
+    if python3 "$ROOT/tests/regressions/inline_budget.py" "$LUMA" linux-arm64 qemu-aarch64; then
+        ok "Nested inlining preserves registers across the inline budget boundary on qemu-aarch64"
+    else
+        fail "Nested inlining lost values across the inline budget boundary on qemu-aarch64"
+    fi
+
     for fixture in run/floats regressions/float_across_calls; do
         for profile in "" "--release"; do
             if "$LUMA" build $profile --target linux-arm64 "$ROOT/tests/$fixture.lm" -o "$TMP/floats_a64" >/dev/null &&
@@ -2332,11 +2350,22 @@ if command -v qemu-aarch64 >/dev/null 2>&1; then
         done
     done
 
-    "$LUMA" build --target linux-arm64 "$ROOT/tests/run/enums_switch.lm" -o "$TMP/enums_a64" >/dev/null
-    if run_eq "$(cat "$ROOT/tests/run/enums_switch.out")" qemu-aarch64 "$TMP/enums_a64"; then
-        ok "ARM64 enums, tagged unions and switch statements"
+    if "$LUMA" build --target linux-arm64 "$ROOT/tests/run/enums_switch.lm" -o "$TMP/enums_a64" >/dev/null &&
+       run_eq "$(cat "$ROOT/tests/run/enums_switch.out")" qemu-aarch64 "$TMP/enums_a64" &&
+       "$LUMA" build --target linux-arm64 --release "$ROOT/tests/run/enums_switch.lm" -o "$TMP/enums_a64_rel" >/dev/null &&
+       run_eq "$(cat "$ROOT/tests/run/enums_switch.out")" qemu-aarch64 "$TMP/enums_a64_rel"; then
+        ok "ARM64 enums, tagged unions and switch statements (debug and release)"
     else
         fail "enum + tagged union + switch suite mismatch on qemu-aarch64"
+    fi
+
+    if "$LUMA" build --target linux-arm64 "$ROOT/tests/regressions/enum_match_payload.lm" -o "$TMP/enum_match_a64" >/dev/null &&
+       [ "$(qemu-aarch64 "$TMP/enum_match_a64")" = "$(cat "$ROOT/tests/regressions/enum_match_payload.out")" ] &&
+       "$LUMA" build --target linux-arm64 --release "$ROOT/tests/regressions/enum_match_payload.lm" -o "$TMP/enum_match_a64_rel" >/dev/null &&
+       [ "$(qemu-aarch64 "$TMP/enum_match_a64_rel")" = "$(cat "$ROOT/tests/regressions/enum_match_payload.out")" ]; then
+        ok "ARM64 match multi-payload enum destructuring (debug and release)"
+    else
+        fail "ARM64 match multi-payload enum destructuring mismatch on qemu-aarch64"
     fi
 
     "$LUMA" build --target linux-arm64 "$ROOT/tests/run/structs.lm" -o "$TMP/structs_a64" >/dev/null
@@ -3009,8 +3038,9 @@ else
 fi
 
 if python3 - "$TMP/readline_mac_a64" <<'PYEOF'
-# Both Darwin read error (carry set) and EOF (zero bytes) must
-# reach the same pending-line check, even when cross-compiling.
+# Darwin ARM64 fs.readLine() reads 4 KiB chunks, converts carry-set errors
+# to -errno, retries EINTR, and routes both non-EINTR errors and EOF to the
+# same pending-line check, even when cross-compiling.
 from pathlib import Path
 import struct, sys
 
@@ -3022,22 +3052,23 @@ assert len(matches) == 1, f"expected one Darwin ARM64 stdin read, found {matches
 read = matches[0]
 def target(offset, condition):
     word, = struct.unpack_from("<I", data, offset)
-    assert word & 0xff00001f == 0x54000000 | condition
+    assert word & 0xff00001f == 0x54000000 | condition, hex(word)
     imm = (word >> 5) & 0x7ffff
     return offset + 4 * ((imm ^ 0x40000) - 0x40000)
 
 # Darwin reports positive errno with carry set. Normalize it, retry EINTR,
 # then send EOF and all other errors to the pending-line check.
-assert target(read + 8, 3) == read + 16  # b.lo skips negation on success
-assert struct.unpack_from("<II", data, read + 12) == (0xcb0003e0, 0xb100101f)
-assert target(read + 20, 0) == read - 12  # b.eq refill
+assert struct.unpack_from("<I", data, read - 4)[0] == 0xd2820002   # mov x2, #4096
+assert target(read + 8, 3) == read + 16                            # b.lo/b.cc skips negation on success
+assert struct.unpack_from("<II", data, read + 12) == (0xcb0003e0, 0xb100101f)  # neg x0, x0; cmn x0, #4
+assert target(read + 20, 0) == read - 12                           # b.eq refill
 assert struct.unpack_from("<I", data, read + 24)[0] == 0xf100001f  # cmp x0, #0
-eof = target(read + 28, 13)  # b.le
-assert read + 28 < eof < len(data)
+eof = target(read + 28, 13)                                        # b.le eof
+assert read + 28 < eof < len(data), (read, eof)
 assert struct.unpack_from("<I", data, eof)[0] & 0xff00001f == 0xb5000014  # cbnz x20, finish
 PYEOF
 then
-    ok "macOS ARM64 fs.readLine() branches to the pending-line check on error and EOF"
+    ok "macOS ARM64 fs.readLine() buffers 4 KiB, retries EINTR, and branches to pending-line check on error/EOF"
 else
     fail "macOS ARM64 fs.readLine() error/EOF code generation"
 fi
@@ -4386,6 +4417,11 @@ if python3 -B "$ROOT/tests/cli/build_safety.py" --selfhost "$TMP/rebuilt"; then
     ok "Self-hosted new, init and run preserve existing files"
 else
     fail "Self-hosted new, init and run preserve existing files"
+fi
+if python3 -B "$ROOT/tests/cli/selfhost_os_exec.py" "$TMP/rebuilt" "${SH_SLICE_ARGS[@]}"; then
+    ok "Self-hosted os.exec reports signal exit codes and fork failures"
+else
+    fail "Self-hosted os.exec signal and fork handling"
 fi
 if python3 -B "$ROOT/tests/cli/selfhost_diagnostics.py" "$TMP/rebuilt" --full "$LUMA"; then
     ok "Self-hosted diagnostic and safety error codes match the full compiler"

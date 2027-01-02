@@ -765,104 +765,6 @@ a64_win_emit_fs_os_helpers:
     leave
     ret
 
-# a64_win_emit_fs_read_line(rdi=&g_helper_offs) - HELPER_FS_READ_LINE(x0=&out_opt)
-# Uses 4 KiB BSS stdin buffer at bss+0x62000 ([pos, end, 4096B]) for 1 ReadFile / 4 KiB.
-.global a64_win_emit_fs_read_line
-a64_win_emit_fs_read_line:
-    push rbp; mov rbp, rsp
-    push rbx; push r12; push r13; push r14; push r15
-    mov r12, rdi
-    cmp qword ptr [rip + g_bss_size], 0x64000
-    jae 1f
-    mov qword ptr [rip + g_bss_size], 0x64000
-1:  mov rax, qword ptr [rip + g_code_len]
-    mov qword ptr [r12 + HELPER_FS_READ_LINE * 8], rax
-    call a64_emit_net_pro
-    WORDS
-    .long 0xD10103FF         # sub sp, sp, #64 ([sp..23]=sb, [sp+40]=nread)
-    .long 0xAA0003F3         # x19 = out_opt
-    .long 0xD2800014         # x20 = got_any = 0
-    .long 0xD2800015         # x21 = hStdin (lazy)
-    .long 0xF90003FF         # sb = {0,0,0}
-    .long 0xF90007FF
-    .long 0xF9000BFF
-    WORDS_END
-    mov r13, qword ptr [rip + g_code_len]
-    mov edi, 0x90000016; call a64_emit32    # adrp x22, bss_page
-    mov edi, r13d; mov esi, PATCH_BSS; xor edx, edx; call patch_add_plain
-    mov edi, 0x91418AD6; call a64_emit32    # add x22, x22, #0x62, lsl #12
-    mov r13, qword ptr [rip + g_code_len]   # read_loop:
-    WORD_PAIR 0xA9402AC9, 0xEB0A013F        # ldp x9, x10, [x22] (pos, end) ; cmp x9, x10
-    mov edi, 3; call a64_emit_bcond_ph; push rax # [0] b.lo have_byte
-    mov edi, 21; call a64_emit_cbnz_ph; push rax # [H] cbnz x21, have_handle
-    mov edi, 0x92800120; call a64_emit32    # mov x0, #-10 (STD_INPUT_HANDLE)
-    mov edi, WIN_IAT_GET_STD_HANDLE; call a64_emit_win_call
-    mov edi, 0xAA0003F5; call a64_emit32    # x21 = hStdin
-    pop rdi; mov rsi, qword ptr [rip + g_code_len]; call a64_patch_b19 # [H]
-    WORDS
-    .long 0xB9002BFF         # str wzr, [sp, #40] (nread=0)
-    .long 0xAA1503E0         # x0 = hStdin
-    .long 0x910042C1         # x1 = x22 + 16 (4096B buf)
-    .long 0xD2820002         # x2 = 4096
-    .long 0x9100A3E3         # x3 = sp + 40 (&nread)
-    .long 0xD2800004         # x4 = NULL
-    WORDS_END
-    mov edi, WIN_IAT_READ_FILE; call a64_emit_win_call
-    xor edi, edi; call .Lw64_emit_cbz_w_ph; push rax # [1] cbz w0, eof (#799)
-    mov edi, 0xB9402BE9; call a64_emit32    # ldr w9, [sp, #40]
-    mov edi, 9; call .Lw64_emit_cbz_w_ph; push rax # [2] cbz w9, eof
-    WORD_PAIR 0xF90002DF, 0xF90006C9        # str xzr, [x22] (pos=0) ; str x9, [x22, #8] (end=nread)
-    mov edi, 0xD2800009; call a64_emit32    # mov x9, #0
-    # have_byte:
-    mov rdi, qword ptr [rsp + 16]; mov rsi, qword ptr [rip + g_code_len]; call a64_patch_b19 # [0]
-    WORDS
-    .long 0x910042CA         # add x10, x22, #16
-    .long 0x38696941         # ldrb w1, [x10, x9]
-    .long 0x91000529         # add x9, x9, #1
-    .long 0xF90002C9         # str x9, [x22] (pos++)
-    .long 0xD2800034         # x20 = 1 (got_any)
-    .long 0x7100283F         # cmp w1, #10 ('\n')
-    WORDS_END
-    mov edi, 0; call a64_emit_bcond_ph; mov r14, rax # b.eq done_line
-    mov edi, 0x910003E0; call a64_emit32    # x0 = sp (&sb)
-    mov edi, HELPER_SB_APPEND_BYTE; xor esi, esi; call a64_emit_bl_helper
-    call a64_emit_b_ph; mov edi, eax; mov esi, r13d; call a64_patch_b26
-    # done_line: strip trailing '\r'
-    mov edi, r14d; mov rsi, qword ptr [rip + g_code_len]; call a64_patch_b19
-    mov edi, 0xF94007E9; call a64_emit32
-    mov edi, 9; call a64_emit_cbz_ph; push rax # [3] finish
-    WORD_PAIR 0xF94003EA, 0xD1000529
-    WORD_PAIR 0x3869694B, 0x7100357F  # '\r'
-    mov edi, 1; call a64_emit_bcond_ph; push rax # [4] finish
-    mov edi, 0xF90007E9; call a64_emit32
-    call a64_emit_b_ph; push rax            # [5] finish
-    # eof:
-    mov rsi, qword ptr [rip + g_code_len]
-    mov rdi, qword ptr [rsp + 24]; call a64_patch_b19 # [2]
-    mov rdi, qword ptr [rsp + 32]; call a64_patch_b19 # [1]
-    mov edi, 20; call a64_emit_cbnz_ph; push rax # [6] finish
-    WORD_PAIR 0xF900027F, 0xF900067F
-    call a64_emit_b_ph; mov r15, rax        # exit
-    # finish:
-    mov rsi, qword ptr [rip + g_code_len]
-    pop rdi; call a64_patch_b19             # [6]
-    pop rdi; call a64_patch_b26             # [5]
-    pop rdi; call a64_patch_b19             # [4]
-    pop rdi; call a64_patch_b19             # [3]
-    add rsp, 24                             # drop [0],[1],[2]
-    mov edi, 0x910003E0; call a64_emit32
-    mov edi, HELPER_SB_TO_STR; xor esi, esi; call a64_emit_bl_helper
-    WORD_PAIR 0xAA0003F5, 0x910003E0
-    mov edi, HELPER_VEC_FREE; xor esi, esi; call a64_emit_bl_helper
-    WORD_PAIR 0xD2800029, 0xF9000269
-    mov edi, 0xF9000675; call a64_emit32
-    mov edi, r15d; mov rsi, qword ptr [rip + g_code_len]; call a64_patch_b26
-    WORD_PAIR 0xAA1303E0, 0x910103FF  # add sp, sp, #64
-    call a64_emit_net_epi
-    pop r15; pop r14; pop r13; pop r12; pop rbx
-    leave
-    ret
-
 # a64_win_emit_fs_raw_io(rdi=&g_helper_offs) - HELPER_FS_RAW_IO(x0=path, x1=ptr, x2=len, x3=mode) -> x0 (#732: -GetLastError)
 .global a64_win_emit_fs_raw_io
 a64_win_emit_fs_raw_io:
@@ -1270,7 +1172,11 @@ a64_win_emit_ext_fs_os:
     .long 0xAA1603E2         # mov x2, x22 (len incl NUL)
     WORDS_END
     call a64_emit_memcpy_x0_x1_x2
-    WORD_PAIR 0xAA1403E0, 0xF9412BE1        # mov x0, x20 (out_vec) ; ldr x1, [sp, #592]
+    WORDS
+    .long 0xAA1403E0         # mov x0, x20 (out_vec)
+    .long 0xF9412BE1         # ldr x1, [sp, #592]
+    .long 0xD2800102         # mov x2, #8 (sizeof(str))
+    WORDS_END
     mov edi, HELPER_VEC_PUSH; xor esi, esi; call a64_emit_bl_helper
     # next:
     mov rsi, qword ptr [rip + g_code_len]
