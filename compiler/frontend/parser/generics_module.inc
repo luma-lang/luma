@@ -696,7 +696,25 @@ p_is_generic_call:
     cmp eax, TOK_RBRACKET; je 8f
     cmp eax, TOK_INT; je 8f
     cmp eax, TOK_FAT_ARROW; je 8f
-    cmp eax, TOK_QUESTION
+    cmp eax, TOK_DOT
+    jne 33f
+    # `.` inside `<...>` only allowed between two identifiers (`ns.Point`)
+    test edx, edx
+    jz 9f
+    lea r9, [rcx - 1]
+    shl r9, TOK_SHIFT
+    add r9, qword ptr [rip + g_toks]
+    cmp dword ptr [r9 + TOK_OFF_KIND], TOK_IDENT
+    jne 9f
+    lea r9, [rcx + 1]
+    cmp r9, qword ptr [rip + g_tok_count]
+    jae 9f
+    shl r9, TOK_SHIFT
+    add r9, qword ptr [rip + g_toks]
+    cmp dword ptr [r9 + TOK_OFF_KIND], TOK_IDENT
+    je 8f
+    jmp 9f
+33: cmp eax, TOK_QUESTION
     jne 9f
     # `?` at top level of type_args (e.g. `i64?`, `((i64) => i64)?`) can only precede `,`, `>`, or `>>`
     lea r9, [rcx + 1]

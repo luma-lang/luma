@@ -516,7 +516,7 @@ resolve_imports:
     mov edx, dword ptr [r12 + IMP_OFF_TARGET]
     call gstruct_find_in_mod
     cmp eax, -1
-    je .Lri_missing
+    je .Lri_try_gfn
     mov edi, eax
     call gstruct_export_info
     mov r9d, edx
@@ -524,6 +524,33 @@ resolve_imports:
     jz .Lri_private
 .Lri_type_ok:
     mov dword ptr [r12 + IMP_OFF_FN], -3    # resolved exported struct/enum import
+    cmp qword ptr [rip + g_lsp_mode], 0; je .Lri_next
+    mov r13d, r9d
+    mov edi, dword ptr [r12 + IMP_OFF_REMOTE]
+    mov esi, r13d
+    call sema_lsp_bind
+    mov edi, dword ptr [r12 + IMP_OFF_LOCAL]
+    mov esi, r13d
+    call sema_lsp_bind
+    jmp .Lri_next
+.Lri_try_gfn:
+    mov rdi, r14
+    mov rsi, r15
+    mov edx, dword ptr [r12 + IMP_OFF_TARGET]
+    xor ecx, ecx
+    call sema_find_gfn_in_mod
+    cmp rax, -1
+    je .Lri_missing
+    shl rax, 5
+    lea rcx, [rip + s_gfns]
+    add rcx, rax
+    mov r9d, dword ptr [rcx + 20]           # def_tok
+    mov eax, dword ptr [rcx + 0]            # NODE_FN idx
+    shl rax, NODE_SHIFT
+    add rax, qword ptr [rip + g_nodes]
+    test dword ptr [rax + NODE_OFF_FLAGS], FLAG_EXPORT
+    jz .Lri_private
+    mov dword ptr [r12 + IMP_OFF_FN], -4    # resolved exported generic function import
     cmp qword ptr [rip + g_lsp_mode], 0; je .Lri_next
     mov r13d, r9d
     mov edi, dword ptr [r12 + IMP_OFF_REMOTE]

@@ -39,6 +39,7 @@ pk_storage:     .quad 0
 pk_filename:    .space PK_CAP
 pk_dir_buf:     .space PK_CAP
 pk_err_path:    .space PK_CAP + 128
+pk_root_text:   .space 65536
 pk_stat:        .space 16
 pk_dir_stat:    .space 16
 pk_count:       .quad 0
@@ -256,6 +257,8 @@ pkg_open:
     mov qword ptr [rbx + PK_FILE], r13
     mov rdi, r12
     call cstr_len
+    cmp rax, PK_CAP
+    jae .Lpko_read
     lea rcx, [rax + 1]
     mov rdi, r13
     mov rsi, r12
@@ -267,14 +270,21 @@ pkg_open:
     cmp r12, rcx
     jne .Lpko_disk
     mov rax, qword ptr [rip + pk_original_len]
-    mov rdi, r13
     lea rsi, [rip + p_toml_buf]
     cmp qword ptr [rip + pg_pending], 0
     je 3f
     lea rsi, [rip + pk_edited]
     mov rax, qword ptr [rip + pg_pending]
-3:  lea rcx, [rax + 1]
+3:  cmp rax, PK_CAP - 1
+    jbe .Lpko_copy
+    cmp rax, 65535
+    ja .Lpko_read
+    lea r13, [rip + pk_root_text]
+.Lpko_copy:
+    mov rdi, r13
+    mov rcx, rax
     rep movsb
+    mov byte ptr [rdi], 0
     jmp 1f
 .Lpko_disk:
     mov rsi, r13
@@ -640,7 +650,23 @@ pkg_parse:
     mov qword ptr [rbx + PK_ENTRY], rax
     jmp .Lpk_trail
 .Lpk_dep:
-    test rsi, rsi; jz .Lpk_format
+    test rsi, rsi; jz .Lpk_dep_format
+    cmp rsi, 240; ja .Lpk_dep_format
+    xor ecx, ecx
+.Lpk_dep_chk:
+    cmp rcx, rsi; jae .Lpk_dep_ok
+    movzx eax, byte ptr [r14 + rcx]
+    cmp al, '_'; je .Lpk_dep_next
+    cmp al, '-'; je .Lpk_dep_next
+    lea edx, [rax - 48]
+    cmp edx, 9; jbe .Lpk_dep_next
+    or eax, 32
+    sub eax, 'a'
+    cmp eax, 25; ja .Lpk_dep_format
+.Lpk_dep_next:
+    inc rcx
+    jmp .Lpk_dep_chk
+.Lpk_dep_ok:
     lea r15, [r14 + rsi]
     call pk_space
     cmp al, '='; jne .Lpk_format

@@ -73,12 +73,15 @@ own_catch_ptr:   .quad 0           # active try-catch join snapshot (0 = none)
 own_catch_hit:   .quad 0
 own_defer_ptr:   .quad 0           # active defer exit join snapshot (0 = none)
 own_defer_hit:   .quad 0
+own_defer_ret_ptr: .quad 0         # active defer function-exit (return/?) join snapshot (0 = none)
+own_defer_ret_hit: .quad 0
 own_snap_sp:     .quad 0           # byte offset into own_snap_pool
 own_sync_mask:   .quad 0           # scratch mask in sema_compute_sync_frees
 own_state:       .space OWN_MAX_VARS        # u8[4096]: 0=LIVE,1=MOVED,2=MMOVED,3=FREED,4=MFREED
 own_kind:        .space OWN_MAX_VARS        # u8[4096]: 0=NONE,1=CONT,2=SYNC,3=TASK
 own_sync_grp:    .space OWN_MAX_VARS * 2    # u16[4096]: root sync var_id + 1 (0 = none)
-own_async_task:  .space OWN_MAX_VARS * 2    # u16[4096]: borrowing task var_id + 1 (0=none, 0xFFFE=reported)
+own_async_task:  .space OWN_MAX_VARS * 2    # u16[4096]: slot 1 task_vid+1 (bit14=mut, 0xFFFC/D=pending, 0xFFFE=rep, 0xFFFF=multi)
+own_async_task2: .space OWN_MAX_VARS * 2    # u16[4096]: slot 2 concurrent task_vid+1 (same encoding)
 own_tok:         .space OWN_MAX_VARS * 4    # u32[4096]: move/free site token
 own_async_tok:   .space OWN_MAX_VARS * 4    # u32[4096]: async call token
 own_def_tok:     .space OWN_MAX_VARS * 4    # u32[4096]: declaration token per var_id

@@ -333,7 +333,7 @@ own_sync_scan:
     ret
 
 # ==============================================================================
-# Part 2: Snapshot Pool Helpers (own_state[N], own_sync_grp[N], own_async_task[N])
+# Part 2: Snapshot Pool Helpers (own_state[N], own_sync_grp[N], own_async_task[N], own_async_task2[N])
 # ==============================================================================
 
 # own_snap_alloc() -> rax (snapshot ptr in own_snap_pool, or 0 if pool full/N=0)
@@ -341,7 +341,8 @@ own_snap_alloc:
     mov rcx, qword ptr [rip + own_nvars]
     test rcx, rcx
     jz .Losa_none
-    lea rdx, [rcx + rcx * 4]                # 5 * N bytes
+    lea rdx, [rcx * 8]
+    sub rdx, rcx                            # 7 * N bytes (1 + 2 + 2 + 2)
     add rdx, 7
     and rdx, -8
     mov rax, qword ptr [rip + own_snap_sp]
@@ -381,11 +382,19 @@ own_snap_save:
 4:  lea rdi, [rdi + rcx * 2]
     lea rsi, [rip + own_async_task]
     xor edx, edx
-5:  cmp rdx, rcx; jae .Losv_ret
+5:  cmp rdx, rcx; jae 6f
     movzx eax, word ptr [rsi + rdx * 2]
     mov word ptr [rdi + rdx * 2], ax
     inc rdx
     jmp 5b
+6:  lea rdi, [rdi + rcx * 2]
+    lea rsi, [rip + own_async_task2]
+    xor edx, edx
+7:  cmp rdx, rcx; jae .Losv_ret
+    movzx eax, word ptr [rsi + rdx * 2]
+    mov word ptr [rdi + rdx * 2], ax
+    inc rdx
+    jmp 7b
 .Losv_ret:
     ret
 
@@ -414,11 +423,19 @@ own_snap_restore:
 4:  lea rdi, [rdi + rcx * 2]
     lea rsi, [rip + own_async_task]
     xor edx, edx
-5:  cmp rdx, rcx; jae .Losr_ret
+5:  cmp rdx, rcx; jae 6f
     movzx eax, word ptr [rdi + rdx * 2]
     mov word ptr [rsi + rdx * 2], ax
     inc rdx
     jmp 5b
+6:  lea rdi, [rdi + rcx * 2]
+    lea rsi, [rip + own_async_task2]
+    xor edx, edx
+7:  cmp rdx, rcx; jae .Losr_ret
+    movzx eax, word ptr [rdi + rdx * 2]
+    mov word ptr [rsi + rdx * 2], ax
+    inc rdx
+    jmp 7b
 .Losr_ret:
     ret
 
@@ -441,6 +458,79 @@ own_join_byte:
 2:  mov eax, OWN_ST_MFREED
 9:  ret
 
+# own_task_slot_merge(r10=slot1_base, r11=slot2_base, r8=var_idx, edx=val) -> eax (1 if changed)
+# Merges a non-zero async task borrow entry `val` into (slot1[var_idx], slot2[var_idx]).
+own_task_slot_merge:
+    test edx, edx
+    jz .Lotsm_no
+    cmp edx, 0xFFFE
+    je .Lotsm_no
+    movzx eax, word ptr [r10 + r8 * 2]
+    cmp eax, 0xFFFF
+    je .Lotsm_no
+    test eax, eax
+    jz .Lotsm_put1
+    cmp eax, 0xFFFE
+    je .Lotsm_put1
+    cmp eax, edx
+    je .Lotsm_no
+    # Same task_vid with different mutability: upgrade to mut (OR bit 14)
+    cmp eax, 0x8000; jae .Lotsm_try2
+    cmp edx, 0x8000; jae .Lotsm_try2
+    push rcx
+    mov ecx, eax; and ecx, 0x3FFF
+    push rax
+    mov eax, edx; and eax, 0x3FFF
+    cmp ecx, eax
+    pop rax
+    pop rcx
+    jne .Lotsm_try2
+    or eax, edx
+    cmp ax, word ptr [r10 + r8 * 2]
+    je .Lotsm_no
+    mov word ptr [r10 + r8 * 2], ax
+    mov eax, 1
+    ret
+.Lotsm_try2:
+    movzx eax, word ptr [r11 + r8 * 2]
+    test eax, eax
+    jz .Lotsm_put2
+    cmp eax, 0xFFFE
+    je .Lotsm_put2
+    cmp eax, edx
+    je .Lotsm_no
+    cmp eax, 0x8000; jae .Lotsm_ovf
+    cmp edx, 0x8000; jae .Lotsm_ovf
+    push rcx
+    mov ecx, eax; and ecx, 0x3FFF
+    push rax
+    mov eax, edx; and eax, 0x3FFF
+    cmp ecx, eax
+    pop rax
+    pop rcx
+    jne .Lotsm_ovf
+    or eax, edx
+    cmp ax, word ptr [r11 + r8 * 2]
+    je .Lotsm_no
+    mov word ptr [r11 + r8 * 2], ax
+    mov eax, 1
+    ret
+.Lotsm_ovf:
+    mov word ptr [r10 + r8 * 2], 0xFFFF
+    mov eax, 1
+    ret
+.Lotsm_put1:
+    mov word ptr [r10 + r8 * 2], dx
+    mov eax, 1
+    ret
+.Lotsm_put2:
+    mov word ptr [r11 + r8 * 2], dx
+    mov eax, 1
+    ret
+.Lotsm_no:
+    xor eax, eax
+    ret
+
 # own_snap_join_into_cur(rdi=snap_ptr) -> eax (1 if live state changed, 0 if unchanged)
 own_snap_join_into_cur:
     xor r9d, r9d                            # changed = 0
@@ -449,6 +539,8 @@ own_snap_join_into_cur:
     mov rcx, qword ptr [rip + own_nvars]
     test rcx, rcx
     jz .Losj_ret
+    push r12
+    mov r12, rdi                            # r12 = snap_state base
     lea rsi, [rip + own_state]
     xor r8d, r8d
 1:  cmp r8, rcx; jae 2f
@@ -464,32 +556,57 @@ own_snap_join_into_cur:
     jmp 1b
 2:  add rdi, rcx
     lea rsi, [rip + own_sync_grp]
+    lea r10, [rip + own_state]
     xor r8d, r8d
 3:  cmp r8, rcx; jae 4f
     movzx eax, word ptr [rsi + r8 * 2]
-    test eax, eax
-    jnz 31f
     movzx edx, word ptr [rdi + r8 * 2]
+    test eax, eax
+    jnz 32f
     test edx, edx
     jz 31f
     mov word ptr [rsi + r8 * 2], dx
     mov r9d, 1
+    jmp 31f
+32: test edx, edx
+    jz 31f
+    cmp eax, edx
+    je 31f
+    # Conflicting sync alias groups (a+1 vs b+1): if either root is FREED/MFREED, mark h MFREED!
+    dec eax
+    movzx eax, byte ptr [r10 + rax]
+    cmp eax, OWN_ST_FREED; jae 33f
+    dec edx
+    movzx eax, byte ptr [r10 + rdx]
+    cmp eax, OWN_ST_FREED; jae 33f
+    movzx eax, byte ptr [r12 + rdx]
+    cmp eax, OWN_ST_FREED; jb 31f
+33: cmp byte ptr [r10 + r8], OWN_ST_MFREED
+    je 34f
+    mov byte ptr [r10 + r8], OWN_ST_MFREED
+    mov r9d, 1
+34: lea eax, [r8 + 1]
+    cmp word ptr [rsi + r8 * 2], ax
+    je 31f
+    mov word ptr [rsi + r8 * 2], ax
+    mov r9d, 1
 31: inc r8
     jmp 3b
-4:  lea rdi, [rdi + rcx * 2]
-    lea rsi, [rip + own_async_task]
+4:  lea rdi, [rdi + rcx * 2]                # snap.async_task
+    lea r12, [rdi + rcx * 2]                # snap.async_task2
+    lea r10, [rip + own_async_task]
+    lea r11, [rip + own_async_task2]
     xor r8d, r8d
-5:  cmp r8, rcx; jae .Losj_ret
-    movzx eax, word ptr [rsi + r8 * 2]
-    test eax, eax
-    jnz 51f
+5:  cmp r8, rcx; jae 6f
     movzx edx, word ptr [rdi + r8 * 2]
-    test edx, edx
-    jz 51f
-    mov word ptr [rsi + r8 * 2], dx
-    mov r9d, 1
-51: inc r8
+    call own_task_slot_merge
+    or r9d, eax
+    movzx edx, word ptr [r12 + r8 * 2]
+    call own_task_slot_merge
+    or r9d, eax
+    inc r8
     jmp 5b
+6:  pop r12
 .Losj_ret:
     mov eax, r9d
     ret
@@ -508,6 +625,8 @@ own_join_cur_into_snap:
     mov rcx, qword ptr [rip + own_nvars]
     test rcx, rcx
     jz .Lojc_ret
+    push r12
+    mov r12, rdi                            # r12 = snap_state base
     lea rsi, [rip + own_state]
     xor r8d, r8d
 1:  cmp r8, rcx; jae 2f
@@ -519,26 +638,45 @@ own_join_cur_into_snap:
     jmp 1b
 2:  add rdi, rcx
     lea rsi, [rip + own_sync_grp]
+    lea r10, [rip + own_state]
     xor r8d, r8d
 3:  cmp r8, rcx; jae 4f
     movzx eax, word ptr [rdi + r8 * 2]
-    test eax, eax
-    jnz 31f
     movzx edx, word ptr [rsi + r8 * 2]
+    test eax, eax
+    jnz 32f
     mov word ptr [rdi + r8 * 2], dx
+    jmp 31f
+32: test edx, edx
+    jz 31f
+    cmp eax, edx
+    je 31f
+    dec eax
+    movzx eax, byte ptr [r12 + rax]
+    cmp eax, OWN_ST_FREED; jae 33f
+    dec edx
+    movzx eax, byte ptr [r12 + rdx]
+    cmp eax, OWN_ST_FREED; jae 33f
+    movzx eax, byte ptr [r10 + rdx]
+    cmp eax, OWN_ST_FREED; jb 31f
+33: mov byte ptr [r12 + r8], OWN_ST_MFREED
+    lea eax, [r8 + 1]
+    mov word ptr [rdi + r8 * 2], ax
 31: inc r8
     jmp 3b
-4:  lea rdi, [rdi + rcx * 2]
+4:  lea r10, [rdi + rcx * 2]                # snap.async_task
+    lea r11, [r10 + rcx * 2]                # snap.async_task2
     lea rsi, [rip + own_async_task]
+    lea r12, [rip + own_async_task2]
     xor r8d, r8d
-5:  cmp r8, rcx; jae .Lojc_ret
-    movzx eax, word ptr [rdi + r8 * 2]
-    test eax, eax
-    jnz 51f
+5:  cmp r8, rcx; jae 6f
     movzx edx, word ptr [rsi + r8 * 2]
-    mov word ptr [rdi + r8 * 2], dx
-51: inc r8
+    call own_task_slot_merge
+    movzx edx, word ptr [r12 + r8 * 2]
+    call own_task_slot_merge
+    inc r8
     jmp 5b
+6:  pop r12
 .Lojc_ret:
     ret
 
@@ -629,6 +767,17 @@ own_mark_moved_if_local:
     lea rdx, [rip + own_kind]
     cmp byte ptr [rdx + rcx], OWN_K_CONT
     jne 1f
+    # Moving a container while borrowed by an unawaited async task is a heap UAF -> E0205
+    push rbp
+    mov rbp, rsp
+    push rax
+    push rcx
+    mov edi, ecx
+    mov esi, dword ptr [rax + NODE_OFF_TOK]
+    call own_check_mut_async
+    pop rcx
+    pop rax
+    leave
     lea rdx, [rip + own_state]
     cmp byte ptr [rdx + rcx], OWN_ST_LIVE
     jne 2f
@@ -645,10 +794,35 @@ own_check_mut_async:
     lea rax, [rip + own_async_task]
     movzx ecx, word ptr [rax + rdi * 2]
     test ecx, ecx
+    jz 2f
+    cmp ecx, 0xFFFE
+    jne 3f
+2:  lea rax, [rip + own_async_task2]
+    movzx ecx, word ptr [rax + rdi * 2]
+    test ecx, ecx
     jz 1f
     cmp ecx, 0xFFFE
     je 1f
-    lea rdx, [rip + own_def_tok]
+3:  lea rdx, [rip + own_def_tok]
+    mov eax, dword ptr [rdx + rdi * 4]
+    mov edi, esi
+    mov esi, eax
+    jmp own_report_borrow
+1:  ret
+
+# own_check_read_async(edi=vid, esi=use_tok): report E0205 if vid is mutably borrowed by an unawaited task
+own_check_read_async:
+    cmp rdi, qword ptr [rip + own_nvars]
+    jae 1f
+    lea rax, [rip + own_async_task]
+    movzx ecx, word ptr [rax + rdi * 2]
+    cmp ecx, 0x8000; jae 2f
+    test ecx, 0x4000; jnz 3f
+2:  lea rax, [rip + own_async_task2]
+    movzx ecx, word ptr [rax + rdi * 2]
+    cmp ecx, 0x8000; jae 1f
+    test ecx, 0x4000; jz 1f
+3:  lea rdx, [rip + own_def_tok]
     mov eax, dword ptr [rdx + rdi * 4]
     mov edi, esi
     mov esi, eax
@@ -669,9 +843,17 @@ own_check_exit_async:
     lea rax, [rip + own_async_task]
     movzx ecx, word ptr [rax + rbx * 2]
     test ecx, ecx
+    jz .Lcea_chk2
+    cmp ecx, 0xFFFE
+    jne .Lcea_rep
+.Lcea_chk2:
+    lea rax, [rip + own_async_task2]
+    movzx ecx, word ptr [rax + rbx * 2]
+    test ecx, ecx
     jz .Lcea_next
     cmp ecx, 0xFFFE
     je .Lcea_next
+.Lcea_rep:
     lea rdx, [rip + own_async_tok]
     mov edi, dword ptr [rdx + rbx * 4]
     lea rdx, [rip + own_def_tok]
@@ -680,6 +862,8 @@ own_check_exit_async:
     cmp qword ptr [rip + own_silent], 0
     jne .Lcea_next
     lea rax, [rip + own_async_task]
+    mov word ptr [rax + rbx * 2], 0xFFFE
+    lea rax, [rip + own_async_task2]
     mov word ptr [rax + rbx * 2], 0xFFFE
 .Lcea_next:
     inc rbx
@@ -739,8 +923,28 @@ own_check_reassign_task:
     jae .Lcrt_done
     lea rax, [rip + own_async_task]
     movzx ecx, word ptr [rax + rbx * 2]
+    cmp ecx, 0x8000; jae .Lcrt_chk2
+    and ecx, 0x3FFF
+    cmp ecx, r12d
+    je .Lcrt_hit1
+.Lcrt_chk2:
+    lea rax, [rip + own_async_task2]
+    movzx ecx, word ptr [rax + rbx * 2]
+    cmp ecx, 0x8000; jae .Lcrt_next
+    and ecx, 0x3FFF
     cmp ecx, r12d
     jne .Lcrt_next
+    mov edi, r13d
+    lea rdx, [rip + own_def_tok]
+    mov esi, dword ptr [rdx + rbx * 4]
+    call own_report_borrow
+    lea rax, [rip + own_async_task2]
+    mov word ptr [rax + rbx * 2], 0xFFFF
+    cmp qword ptr [rip + own_silent], 0
+    jne .Lcrt_next
+    mov word ptr [rax + rbx * 2], 0xFFFE
+    jmp .Lcrt_next
+.Lcrt_hit1:
     mov edi, r13d
     lea rdx, [rip + own_def_tok]
     mov esi, dword ptr [rdx + rbx * 4]
@@ -761,18 +965,30 @@ own_check_reassign_task:
     leave
     ret
 
-# own_retag_pending_task(edi=lhs_vid): commit pending 0xFFFD async borrows to lhs_vid + 1
+# own_retag_pending_task(edi=lhs_vid): commit pending 0xFFFD/0xFFFC async borrows to lhs_vid + 1 (| 0x4000)
 own_retag_pending_task:
     mov rcx, qword ptr [rip + own_nvars]
     cmp rdi, rcx; jae 9f
     lea edx, [edi + 1]
+    mov r8d, edx
+    or r8d, 0x4000
     lea r9, [rip + own_async_task]
+    lea r10, [rip + own_async_task2]
     xor eax, eax
 1:  cmp rax, rcx; jae 9f
-    cmp word ptr [r9 + rax * 2], 0xFFFD
-    jne 2f
+    movzx r11d, word ptr [r9 + rax * 2]
+    cmp r11d, 0xFFFD; jne 2f
     mov word ptr [r9 + rax * 2], dx
-2:  inc rax
+    jmp 3f
+2:  cmp r11d, 0xFFFC; jne 3f
+    mov word ptr [r9 + rax * 2], r8w
+3:  movzx r11d, word ptr [r10 + rax * 2]
+    cmp r11d, 0xFFFD; jne 4f
+    mov word ptr [r10 + rax * 2], dx
+    jmp 5f
+4:  cmp r11d, 0xFFFC; jne 5f
+    mov word ptr [r10 + rax * 2], r8w
+5:  inc rax
     jmp 1b
 9:  ret
 
@@ -788,12 +1004,30 @@ own_transfer_task:
     lea edx, [edi + 1]
     lea r8d, [esi + 1]
     lea r9, [rip + own_async_task]
+    lea r10, [rip + own_async_task2]
     xor eax, eax
 1:  cmp rax, rcx; jae 9f
-    cmp word ptr [r9 + rax * 2], dx
+    movzx r11d, word ptr [r9 + rax * 2]
+    cmp r11d, 0x8000; jae 2f
+    push r11
+    and r11d, 0x3FFF
+    cmp r11d, edx
+    pop r11
     jne 2f
-    mov word ptr [r9 + rax * 2], r8w
-2:  inc rax
+    and r11d, 0x4000
+    or r11d, r8d
+    mov word ptr [r9 + rax * 2], r11w
+2:  movzx r11d, word ptr [r10 + rax * 2]
+    cmp r11d, 0x8000; jae 3f
+    push r11
+    and r11d, 0x3FFF
+    cmp r11d, edx
+    pop r11
+    jne 3f
+    and r11d, 0x4000
+    or r11d, r8d
+    mov word ptr [r10 + rax * 2], r11w
+3:  inc rax
     jmp 1b
 9:  ret
 
@@ -986,9 +1220,16 @@ own_builtin_arg_kind:
     cmp edi, BUILTIN_FS_READ;            je .Lbak_mut1
     cmp edi, BUILTIN_FS_READ_BYTES;      je .Lbak_mut1
     cmp edi, BUILTIN_UEFI_READ_BYTES;    je .Lbak_mut1
+    cmp edi, BUILTIN_UEFI_READ_BYTES_AT; je .Lbak_mut1
     cmp edi, BUILTIN_NET_EPOLL_WAIT;     je .Lbak_mut1
     cmp edi, BUILTIN_NET_WRITE_U32BE;    je .Lbak_mut0
     cmp edi, BUILTIN_NET_WRITE_U64BE;    je .Lbak_mut0
+    cmp edi, BUILTIN_NET_WRITE_U32LE;    je .Lbak_mut0
+    cmp edi, BUILTIN_NET_WRITE_U64LE;    je .Lbak_mut0
+    cmp edi, BUILTIN_NET_WRITE_U16LE;    je .Lbak_mut0
+    cmp edi, BUILTIN_NET_WRITE_U16BE;    je .Lbak_mut0
+    cmp edi, BUILTIN_NET_COPY_BYTES;     je .Lbak_mut0_sh2
+    cmp edi, BUILTIN_NET_COPY_RANGE;     je .Lbak_mut0_sh2
     cmp edi, BUILTIN_NET_UDP_RECV_FROM;  je .Lbak_mut12
     cmp edi, BUILTIN_NET_UDP_RECV_BATCH; je .Lbak_mut123
     cmp edi, BUILTIN_NET_SEND_BYTES;     je .Lbak_sh1
@@ -999,12 +1240,20 @@ own_builtin_arg_kind:
     cmp edi, BUILTIN_NET_FIND_HDR;       je .Lbak_sh0
     cmp edi, BUILTIN_NET_READ_U32BE;     je .Lbak_sh0
     cmp edi, BUILTIN_NET_READ_U64BE;     je .Lbak_sh0
-    cmp edi, BUILTIN_NET_EQ_BYTES;       je .Lbak_sh0
+    cmp edi, BUILTIN_NET_READ_U32LE;     je .Lbak_sh0
+    cmp edi, BUILTIN_NET_READ_U64LE;     je .Lbak_sh0
+    cmp edi, BUILTIN_NET_READ_U16LE;     je .Lbak_sh0
+    cmp edi, BUILTIN_NET_READ_U16BE;     je .Lbak_sh0
+    cmp edi, BUILTIN_NET_EQ_BYTES;       je .Lbak_sh02
     cmp edi, BUILTIN_NET_UDP_SEND_BYTES; je .Lbak_sh13
     cmp edi, BUILTIN_NET_UDP_SEND_BATCH; je .Lbak_sh123
     jmp .Lbak_zero
 .Lbak_mut0:
     test esi, esi; jz .Lbak_mut; jmp .Lbak_zero
+.Lbak_mut0_sh2:
+    test esi, esi; jz .Lbak_mut
+    cmp esi, 2; je .Lbak_sh
+    jmp .Lbak_zero
 .Lbak_mut1:
     cmp esi, 1; je .Lbak_mut; jmp .Lbak_zero
 .Lbak_mut12:
@@ -1018,6 +1267,10 @@ own_builtin_arg_kind:
     jmp .Lbak_zero
 .Lbak_sh0:
     test esi, esi; jz .Lbak_sh; jmp .Lbak_zero
+.Lbak_sh02:
+    test esi, esi; jz .Lbak_sh
+    cmp esi, 2; je .Lbak_sh
+    jmp .Lbak_zero
 .Lbak_sh1:
     cmp esi, 1; je .Lbak_sh; jmp .Lbak_zero
 .Lbak_sh13:
@@ -1392,7 +1645,8 @@ own_verify_args_array:
     inc r14d
     jmp .Lvaa_ni
 
-    # 3. Rule 5: any MUT arg mutating a variable borrowed by an unawaited async task
+    # 3. Rule 5: any MUT arg mutating a variable borrowed by an unawaited async task,
+    #    or any SHARED arg reading a variable mutably borrowed by an unawaited async task
 .Lvaa_async_mut:
     xor r14d, r14d
 .Lvaa_am:
@@ -1400,13 +1654,19 @@ own_verify_args_array:
     jae .Lvaa_done
     imul rax, r14, OWN_ARG_SIZE
     lea rbx, [r12 + rax]
-    cmp byte ptr [rbx + OWN_ARG_KIND], 2
-    jne .Lvaa_amnext
+    movzx eax, byte ptr [rbx + OWN_ARG_KIND]
+    test eax, eax
+    jz .Lvaa_amnext
     mov edi, dword ptr [rbx + OWN_ARG_ROOT]
     cmp edi, -1
     je .Lvaa_amnext
     mov esi, dword ptr [rbx + OWN_ARG_TOK]
+    cmp eax, 2
+    jne .Lvaa_am_sh
     call own_check_mut_async
+    jmp .Lvaa_amnext
+.Lvaa_am_sh:
+    call own_check_read_async
 .Lvaa_amnext:
     inc r14d
     jmp .Lvaa_am
@@ -1571,7 +1831,8 @@ own_check_call_node:
     jae .Lccn_done
     imul rax, rbx, OWN_ARG_SIZE
     lea rcx, [rsp + rax]
-    cmp byte ptr [rcx + OWN_ARG_KIND], 0
+    movzx r9d, byte ptr [rcx + OWN_ARG_KIND]
+    test r9d, r9d
     je .Lccn_as_next
     mov eax, dword ptr [rcx + OWN_ARG_ROOT]
     cmp eax, -1
@@ -1580,15 +1841,27 @@ own_check_call_node:
     jae .Lccn_as_next
     cmp r15, -1
     je .Lccn_as_unbound
-    # Bind borrowed var `eax` to pending sentinel 0xFFFD (or preserve existing lhs borrow for Rule 5b)
+    # Pending tag: 0xFFFD (shared) or 0xFFFC (mut)
+    mov edx, 0xFFFD
+    cmp r9d, 2
+    jne 1f
+    mov edx, 0xFFFC
+1:  # Keep existing lhs_vid+1 intact (if present in either slot) so own_check_reassign_task reports E0205
     mov ecx, r15d
     and ecx, 0xFFFF
     inc ecx                                 # lhs_vid + 1
-    lea r8, [rip + own_async_task]
-    movzx edx, word ptr [r8 + rax * 2]
-    cmp edx, ecx
-    je .Lccn_as_next                        # keep lhs_vid + 1 intact so own_check_reassign_task reports E0205
-    mov word ptr [r8 + rax * 2], 0xFFFD
+    lea r10, [rip + own_async_task]
+    lea r11, [rip + own_async_task2]
+    movzx r8d, word ptr [r10 + rax * 2]
+    cmp r8d, 0x8000; jae 2f
+    and r8d, 0x3FFF
+    cmp r8d, ecx; je .Lccn_as_next
+2:  movzx r8d, word ptr [r11 + rax * 2]
+    cmp r8d, 0x8000; jae 3f
+    and r8d, 0x3FFF
+    cmp r8d, ecx; je .Lccn_as_next
+3:  mov r8, rax
+    call own_task_slot_merge
     mov edx, dword ptr [r12 + NODE_OFF_TOK]
     lea r8, [rip + own_async_tok]
     mov dword ptr [r8 + rax * 4], edx
@@ -1996,12 +2269,18 @@ own_walk_expr:
     mov edi, dword ptr [r12 + NODE_OFF_SYM]
     mov esi, dword ptr [r12 + NODE_OFF_TOK]
     call own_check_use_var
+    mov edi, dword ptr [r12 + NODE_OFF_SYM]
+    mov esi, dword ptr [r12 + NODE_OFF_TOK]
+    call own_check_read_async
     jmp .Lowe_ret
 
 .Lowe_index:
     mov edi, dword ptr [r12 + NODE_OFF_SYM]
     mov esi, dword ptr [r12 + NODE_OFF_TOK]
     call own_check_use_var
+    mov edi, dword ptr [r12 + NODE_OFF_SYM]
+    mov esi, dword ptr [r12 + NODE_OFF_TOK]
+    call own_check_read_async
     mov qword ptr [rip + own_bind_task], -1
     mov rdi, qword ptr [r12 + NODE_OFF_A]
     call own_walk_expr
@@ -2011,6 +2290,9 @@ own_walk_expr:
     mov edi, dword ptr [r12 + NODE_OFF_SYM]
     mov esi, dword ptr [r12 + NODE_OFF_TOK]
     call own_check_use_var
+    mov edi, dword ptr [r12 + NODE_OFF_SYM]
+    mov esi, dword ptr [r12 + NODE_OFF_TOK]
+    call own_check_read_async
     jmp .Lowe_ret
 
 .Lowe_await:
@@ -2030,11 +2312,19 @@ own_walk_expr:
     xor ecx, ecx
     mov r8, qword ptr [rip + own_nvars]
     lea r9, [rip + own_async_task]
+    lea r10, [rip + own_async_task2]
 1:  cmp rcx, r8; jae .Lowe_ret
-    cmp word ptr [r9 + rcx * 2], dx
-    jne 2f
+    movzx eax, word ptr [r9 + rcx * 2]
+    cmp eax, 0x8000; jae 2f
+    and eax, 0x3FFF
+    cmp eax, edx; jne 2f
     mov word ptr [r9 + rcx * 2], 0
-2:  inc rcx
+2:  movzx eax, word ptr [r10 + rcx * 2]
+    cmp eax, 0x8000; jae 3f
+    and eax, 0x3FFF
+    cmp eax, edx; jne 3f
+    mov word ptr [r10 + rcx * 2], 0
+3:  inc rcx
     jmp 1b
 
 .Lowe_try_op:
@@ -2053,9 +2343,12 @@ own_walk_expr:
     call own_join_cur_into_snap
     jmp .Lowe_ret
 .Lowe_try_fn:
-    # `?` propagating out of function: join into defer and check async borrows
+    # `?` propagating out of function: join into both defer & defer_ret, and check async borrows
     mov rdi, qword ptr [rip + own_defer_ptr]
     lea rsi, [rip + own_defer_hit]
+    call own_join_cur_into_snap
+    mov rdi, qword ptr [rip + own_defer_ret_ptr]
+    lea rsi, [rip + own_defer_ret_hit]
     call own_join_cur_into_snap
     cmp qword ptr [rip + own_defer_depth], 0
     jne .Lowe_ret
@@ -2140,10 +2433,11 @@ own_walk_block:
     push r13
     push r14
     push r15
-    sub rsp, 64
+    sub rsp, 96
     # locals for defer scope:
     # [rsp+0]=old_sp, [rsp+8]=old_defer_ptr, [rsp+16]=old_defer_hit,
-    # [rsp+24]=s_norm, [rsp+32]=div_norm, [rsp+40]=cleanup_node, [rsp+48]=tmp_hit, [rsp+56]=saved_silent
+    # [rsp+24]=s_norm, [rsp+32]=div_norm, [rsp+40]=cleanup_node, [rsp+48]=tmp_hit, [rsp+56]=saved_silent,
+    # [rsp+64]=old_defer_ret_ptr, [rsp+72]=old_defer_ret_hit, [rsp+80]=defer_ret_snap, [rsp+88]=ret_hit
 
     cmp rdi, -1; je .Lowb_ret
     cmp rdi, qword ptr [rip + g_node_count]; jae .Lowb_ret
@@ -2171,11 +2465,19 @@ own_walk_block:
     mov qword ptr [rsp + 8], rax
     mov rax, qword ptr [rip + own_defer_hit]
     mov qword ptr [rsp + 16], rax
+    mov rax, qword ptr [rip + own_defer_ret_ptr]
+    mov qword ptr [rsp + 64], rax
+    mov rax, qword ptr [rip + own_defer_ret_hit]
+    mov qword ptr [rsp + 72], rax
 
     call own_snap_alloc
     mov r14, rax                            # defer_join_snap
     mov qword ptr [rip + own_defer_ptr], r14
     mov qword ptr [rip + own_defer_hit], 0
+    call own_snap_alloc
+    mov qword ptr [rsp + 80], rax           # defer_ret_snap
+    mov qword ptr [rip + own_defer_ret_ptr], rax
+    mov qword ptr [rip + own_defer_ret_hit], 0
     inc qword ptr [rip + own_defer_depth]
 
     # Walk remainder body
@@ -2184,6 +2486,8 @@ own_walk_block:
 
     dec qword ptr [rip + own_defer_depth]
     mov r15, qword ptr [rip + own_defer_hit] # early_exit_hit (0 or 1)
+    mov rax, qword ptr [rip + own_defer_ret_hit]
+    mov qword ptr [rsp + 88], rax           # ret_hit (function-exiting return/?)
     mov rax, qword ptr [rip + own_diverged]
     mov qword ptr [rsp + 32], rax           # div_norm
 
@@ -2192,6 +2496,10 @@ own_walk_block:
     mov qword ptr [rip + own_defer_ptr], rcx
     mov rcx, qword ptr [rsp + 16]
     mov qword ptr [rip + own_defer_hit], rcx
+    mov rcx, qword ptr [rsp + 64]
+    mov qword ptr [rip + own_defer_ret_ptr], rcx
+    mov rcx, qword ptr [rsp + 72]
+    mov qword ptr [rip + own_defer_ret_hit], rcx
 
     # Save S_norm if !div_norm
     mov qword ptr [rsp + 24], 0
@@ -2222,13 +2530,29 @@ own_walk_block:
     mov rdi, qword ptr [rip + own_defer_ptr]
     lea rsi, [rip + own_defer_hit]
     call own_join_cur_into_snap
-    # If remainder diverged and we're at outermost defer, check async borrows now after D ran!
+
+    # Handle function-exiting defer paths (return / function-level ?) separately from break/continue
+    cmp qword ptr [rsp + 88], 0
+    je .Lowb_def_post_ret
+    mov rdi, qword ptr [rsp + 80]
+    call own_snap_restore
+    mov qword ptr [rip + own_diverged], 0
+    mov rax, qword ptr [rip + own_silent]
+    mov qword ptr [rsp + 56], rax
+    mov qword ptr [rip + own_silent], 1
+    mov rdi, qword ptr [rsp + 40]
+    call own_walk_stmt
+    mov rax, qword ptr [rsp + 56]
+    mov qword ptr [rip + own_silent], rax
+    mov rdi, qword ptr [rip + own_defer_ret_ptr]
+    lea rsi, [rip + own_defer_ret_hit]
+    call own_join_cur_into_snap
+    cmp qword ptr [rip + own_defer_depth], 0
+    jne .Lowb_def_post_ret
+    call own_check_exit_async
+.Lowb_def_post_ret:
     cmp qword ptr [rsp + 32], 0
     je .Lowb_def_norm_run
-    cmp qword ptr [rip + own_defer_depth], 0
-    jne .Lowb_def_div_out
-    call own_check_exit_async
-.Lowb_def_div_out:
     mov qword ptr [rip + own_diverged], 1
     jmp .Lowb_def_after
 .Lowb_def_norm_run:
@@ -2353,7 +2677,7 @@ own_walk_block:
     jmp .Lowb_loop
 
 .Lowb_ret:
-    add rsp, 64
+    add rsp, 96
     pop r15
     pop r14
     pop r13
@@ -2569,6 +2893,9 @@ own_walk_stmt:
     call own_walk_expr
 1:  mov rdi, qword ptr [rip + own_defer_ptr]
     lea rsi, [rip + own_defer_hit]
+    call own_join_cur_into_snap
+    mov rdi, qword ptr [rip + own_defer_ret_ptr]
+    lea rsi, [rip + own_defer_ret_hit]
     call own_join_cur_into_snap
     mov rdi, qword ptr [r12 + NODE_OFF_A]
     cmp rdi, -1
@@ -3247,7 +3574,8 @@ sema_ownership_fn:
     lea rdi, [rip + own_state];      mov rsi, r12; call mem_zero
     lea rdi, [rip + own_kind];       mov rsi, r12; call mem_zero
     lea rdi, [rip + own_sync_grp];   lea rsi, [r12 * 2]; call mem_zero
-    lea rdi, [rip + own_async_task]; lea rsi, [r12 * 2]; call mem_zero
+    lea rdi, [rip + own_async_task];  lea rsi, [r12 * 2]; call mem_zero
+    lea rdi, [rip + own_async_task2]; lea rsi, [r12 * 2]; call mem_zero
 
     # Fill own_def_tok with -1 and classify own_kind from g_var_meta
     mov r8, qword ptr [rip + g_var_meta]
@@ -3309,6 +3637,8 @@ sema_ownership_fn:
     mov qword ptr [rip + own_catch_hit], 0
     mov qword ptr [rip + own_defer_ptr], 0
     mov qword ptr [rip + own_defer_hit], 0
+    mov qword ptr [rip + own_defer_ret_ptr], 0
+    mov qword ptr [rip + own_defer_ret_hit], 0
     mov qword ptr [rip + own_snap_sp], 0
 
     mov rdi, qword ptr [r14 + NODE_OFF_B]

@@ -566,12 +566,15 @@ sys_spawn_cc:
 .Lscc_parent:
     mov rbx, rax
     mov dword ptr [rbp - 536], 0
+.Lscc_wait:
     mov rdi, rbx
     lea rsi, [rbp - 536]
     xor edx, edx
     xor r10d, r10d
     mov eax, SYS_WAIT4
     syscall
+    cmp rax, -4                         # EINTR
+    je .Lscc_wait
     test rax, rax
     js .Lscc_err
     mov eax, dword ptr [rbp - 536]

@@ -731,12 +731,18 @@ sys_spawn_cc:
     movz x16, #1
     svc #0x80
     brk #1
-1:  mov x1, x28
+1:  mov w19, w0
+10: mov w0, w19
+    mov x1, x28
     mov w2, #0
-    bl _waitpid
-    cmp w0, #0
-    b.lt 8f
-    ldr w0, [x28]
+    mov x3, #0
+    movz x16, #7                      // wait4
+    svc #0x80
+    b.cc 11f
+    cmp w0, #4                        // EINTR
+    b.eq 10b
+    b 8f
+11: ldr w0, [x28]
     tst w0, #0x7F
     b.ne 8f
     ubfx w0, w0, #8, #8

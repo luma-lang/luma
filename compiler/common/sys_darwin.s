@@ -79,24 +79,40 @@ sys_is_runnable_target:
     leave
     ret
 
-# sys_write(rdi=fd, rsi=buf, rdx=len) -> rax
+# sys_write(rdi=fd, rsi=buf, rdx=len) -> rax (bytes written or -errno)
 .global sys_write
 sys_write:
     push rbp
     mov rbp, rsp
     and rsp, -16
     call _write
-    leave
+    test rax, rax
+    jns 1f
+    call ___error
+    movsxd rax, dword ptr [rax]
+    neg rax
+    test rax, rax
+    js 1f
+    mov rax, -1
+1:  leave
     ret
 
-# sys_read(rdi=fd, rsi=buf, rdx=len) -> rax
+# sys_read(rdi=fd, rsi=buf, rdx=len) -> rax (bytes read or -errno)
 .global sys_read
 sys_read:
     push rbp
     mov rbp, rsp
     and rsp, -16
     call _read
-    leave
+    test rax, rax
+    jns 1f
+    call ___error
+    movsxd rax, dword ptr [rax]
+    neg rax
+    test rax, rax
+    js 1f
+    mov rax, -1
+1:  leave
     ret
 
 # sys_replace_mode(rdi=path) -> permissions of a writable, unaliased regular file.
@@ -634,13 +650,18 @@ sys_spawn_cc:
     call _execvp
     mov edi, 127
     call sys_exit
-1:  mov edi, eax
+1:  mov ebx, eax
+2:  mov edi, ebx
     lea rsi, [rbp - 8]
     xor edx, edx
     call _waitpid
     test eax, eax
-    js 8f
-    mov eax, dword ptr [rbp - 8]
+    jns 3f
+    call ___error
+    cmp dword ptr [rax], 4              # EINTR
+    je 2b
+    jmp 8f
+3:  mov eax, dword ptr [rbp - 8]
     test eax, 0x7F
     jnz 8f
     shr eax, 8

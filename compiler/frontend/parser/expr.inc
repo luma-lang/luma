@@ -2093,7 +2093,21 @@ p_check_generic_call:
     lea rdx, [rip + .Lstr_result]
     call slice_eq_cstr
     test eax, eax
-    jz .Lpgc_next
+    jnz .Lpgc_is_type
+    # Namespace-qualified imported type: `ns.Type`
+    lea rcx, [r12 + 1]
+    cmp rcx, qword ptr [rip + g_tok_count]
+    jae .Lpgc_next
+    shl rcx, TOK_SHIFT
+    add rcx, qword ptr [rip + g_toks]
+    cmp dword ptr [rcx + TOK_OFF_KIND], TOK_DOT
+    jne .Lpgc_next
+    mov rdi, qword ptr [rbx + TOK_OFF_PTR]
+    mov esi, dword ptr [rbx + TOK_OFF_LEN]
+    mov edx, dword ptr [rip + p_mod]
+    call imp_find_ns_target
+    cmp eax, -1
+    je .Lpgc_next
 .Lpgc_is_type:
     mov r15d, 1
 .Lpgc_next:

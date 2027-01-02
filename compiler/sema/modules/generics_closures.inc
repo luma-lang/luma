@@ -59,12 +59,36 @@ sema_find_gfn:
     call sema_find_gfn_in_mod
     cmp rax, -1
     jne 9f
-    # Not defined in current module: check explicit imports for an exported generic template
+    # Not defined in current module: check explicit named imports with IMP_OFF_FN == -4
+    mov rax, qword ptr [rip + g_cur_mod]
+    cmp rax, qword ptr [rip + g_mod_count]
+    jae 8f
+    lea rcx, [rip + g_mod_imp_start]
+    mov ebx, dword ptr [rcx + rax * 4]
+    lea rcx, [rip + g_mod_imp_end]
+    mov r14d, dword ptr [rcx + rax * 4]
+1:  cmp rbx, r14
+    jae 8f
+    mov rax, rbx
+    shl rax, IMP_SHIFT
+    add rax, qword ptr [rip + g_imp_tab]
+    cmp dword ptr [rax + IMP_OFF_FN], -4
+    jne 2f
+    mov eax, dword ptr [rax + IMP_OFF_LOCAL]
+    shl rax, TOK_SHIFT
+    add rax, qword ptr [rip + g_toks]
+    mov ecx, dword ptr [rax + TOK_OFF_LEN]
+    cmp r13d, ecx
+    jne 2f
     mov rdi, r12
-    mov esi, r13d
-    call sema_find_import
-    test rax, rax
-    js 8f
+    mov rsi, r13
+    mov rdx, qword ptr [rax + TOK_OFF_PTR]
+    call slice_eq
+    test eax, eax
+    jnz 3f
+2:  inc rbx
+    jmp 1b
+3:  mov rax, rbx
     shl rax, IMP_SHIFT
     add rax, qword ptr [rip + g_imp_tab]
     mov edx, dword ptr [rax + IMP_OFF_TARGET]

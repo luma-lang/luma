@@ -61,9 +61,13 @@ m_is_build:     .quad 0
 m_is_check:     .quad 0
 m_all_targets:  .quad 0
 m_package:      .quad 0
-m_archive_path: .space 512
-m_archive_dir:  .space 64
-m_archive_tmp:  .space 96
+m_archive_path: .space 528
+m_archive_dir:  .space 320
+m_archive_tmp:  .space 352
+.if .Lcan_package
+m_pkg_rel_dir:  .space 288
+m_pkg_argv:     .space 128
+.endif
 m_libc:         .quad 0         # 0 default, 1 glibc, 2 musl
 m_static:       .quad 0
 
@@ -855,14 +859,20 @@ luma_entry:
     mov rsi, qword ptr [rip + m_out_file]
     lea rdx, [rip + .Lpkg_ext]
     call cstr_concat
+    lea rdi, [rip + m_pkg_rel_dir]
+    lea rsi, [rip + g_proj_root_prefix]
+    lea rdx, [rip + .Lpkg_dir]
+    call cstr_concat
+    lea rdi, [rip + m_archive_dir]
+    lea rsi, [rip + m_pkg_rel_dir]
+    lea rdx, [rip + .Lpkg_stage_sfx]
+    call cstr_concat
+    lea rdi, [rip + m_archive_dir]
+    call cstr_len
+    mov rbx, rax
     call sys_getpid
     lea rdi, [rip + m_archive_dir]
-    lea rsi, [rip + .Lpkg_stage]
-    mov edx, .Lpkg_stage_end - .Lpkg_stage
-    push rax
-    call mem_copy
-    pop rax
-    lea rdi, [rip + m_archive_dir + (.Lpkg_stage_end - .Lpkg_stage)]
+    add rdi, rbx
     mov ecx, 10
 1:  xor edx, edx
     div ecx
@@ -880,7 +890,17 @@ luma_entry:
     lea rsi, [rip + m_archive_dir]
     lea rdx, [rip + .Lpkg_tmp]
     call cstr_concat
-    lea rdi, [rip + .Lpkg_argv]
+    lea rdi, [rip + m_pkg_argv]
+    lea rsi, [rip + .Lpkg_argv]
+    mov edx, 15 * 8
+    call mem_copy
+    lea rdi, [rip + g_proj_root_prefix]
+    call cstr_len
+    lea rcx, [rip + g_proj_outpath]
+    add rcx, rax
+    add rcx, 14
+    lea rdi, [rip + m_pkg_argv]
+    mov qword ptr [rdi + 13 * 8], rcx
     call sys_spawn_tar
     test eax, eax; jnz .Lpackage_cleanup
     lea rdi, [rip + m_archive_tmp]
@@ -3683,8 +3703,7 @@ SEC_RODATA
 .Lerr_package_host: .asciz "error: luma package requires the full Linux x86-64 compiler\n"
 .Lerr_package_usage: .asciz "error: luma package needs a desktop project with a portable name, without a file, -o, --obj or --lib\n"
 .Lerr_package:    .asciz "error: could not create the package. Check GNU tar on PATH and write access to build/release\n"
-.Lpkg_stage:      .ascii "build/release/.package-"
-.Lpkg_stage_end:
+.Lpkg_stage_sfx:  .asciz "/.package-"
 .Lpkg_ext:        .asciz ".tar"
 .Lpkg_tmp:        .asciz "/binary.tar"
 .Lpkg_tar:        .asciz "tar"
@@ -3730,11 +3749,12 @@ project_targets:
     .quad TARGET_FREEBSD_ARM64, .Lall_fbsd_arm
     .quad 0, 0
 
-# g_proj_outpath is always build/release/NAME for a package.
+# Template for m_pkg_argv; entry 13 (member basename) is populated at runtime
+# from g_proj_outpath + strlen(g_proj_root_prefix) + 14.
 .if .Lcan_package
 .Lpkg_argv:
     .quad .Lpkg_tar, .Lpkg_format, .Lpkg_time, .Lpkg_owner, .Lpkg_group, .Lpkg_numeric
-    .quad .Lpkg_mode, .Lpkg_follow, .Lpkg_cf, m_archive_tmp, .Lpkg_C, .Lpkg_dir, .Lpkg_end, g_proj_outpath + 14, 0
+    .quad .Lpkg_mode, .Lpkg_follow, .Lpkg_cf, m_archive_tmp, .Lpkg_C, m_pkg_rel_dir, .Lpkg_end, 0, 0
 .endif
 
 # name, help text, handler
